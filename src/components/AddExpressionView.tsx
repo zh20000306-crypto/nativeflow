@@ -17,7 +17,6 @@ import { formatDate } from '../utils/srs';
 
 interface AddExpressionViewProps {
   onAddCard: (card: ExpressionCard) => void;
-  onOpenSentenceModal: (card: ExpressionCard) => void;
   onToggleStar: (id: string) => void;
 }
 
@@ -33,7 +32,6 @@ const QUICK_PRESETS = [
 
 export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
   onAddCard,
-  onOpenSentenceModal,
   onToggleStar,
 }) => {
   const [inputExpression, setInputExpression] = useState('');
@@ -46,7 +44,7 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
 
   const LOADING_STEPS = [
     '⚡ 正在提取国际音标 (IPA) 与地道中文释义...',
-    '🎯 正在精选 2-3 个最高频典型的应用场景与例句...',
+    '🎯 正在精选 2 个最高频典型的应用场景与例句...',
     '💡 正在拆解使用语感 (Nuance) 与高频地道搭配...',
     '🇬🇧 正在生成柯林斯/牛津级英英双解释义...',
   ];
@@ -138,7 +136,7 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
           scene: eg?.scene || eg?.category || eg?.tag || '真实语境',
           scenarioDescription: eg?.scenarioDescription || eg?.context || eg?.description || '',
         };
-      }).filter((e: any) => e.en).slice(0, 3);
+      }).filter((e: any) => e.en).slice(0, 2);
 
       const newCard: ExpressionCard = {
         id: `card-${Date.now()}`,
@@ -383,12 +381,6 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
               setGeneratedCard((prev) =>
                 prev ? { ...prev, starred: !prev.starred } : null
               );
-            }}
-            onOpenSentenceModal={(c) => {
-              if (!isSaved) {
-                handleSaveCard();
-              }
-              onOpenSentenceModal(c);
             }}
           />
         </div>

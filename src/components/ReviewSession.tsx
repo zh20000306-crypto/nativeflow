@@ -18,17 +18,19 @@ import {
   Coffee,
   RefreshCw,
   Zap,
+  AlertCircle,
+  ChevronUp,
 } from 'lucide-react';
 import { ExpressionCard, ReviewGrade, SentenceEvaluationResult, UserSentenceRecord } from '../types/card';
 import { getDueCards, updateCardWithReview, calculateNextReview } from '../utils/srs';
 import { speakEnglish, stopSpeaking } from '../utils/audio';
+import { postJson } from '../utils/api';
 import { CardView } from './CardView';
 import { ComboSentenceChallenge } from './ComboSentenceChallenge';
 
 interface ReviewSessionProps {
   cards: ExpressionCard[];
   onUpdateCard: (updatedCard: ExpressionCard) => void;
-  onOpenSentenceModal: (card: ExpressionCard) => void;
   onSaveSentence?: (cardId: string, record: UserSentenceRecord) => void;
   onToggleStar: (id: string) => void;
   onNavigateToAdd: () => void;
@@ -38,7 +40,6 @@ interface ReviewSessionProps {
 export const ReviewSession: React.FC<ReviewSessionProps> = ({
   cards,
   onUpdateCard,
-  onOpenSentenceModal,
   onSaveSentence,
   onToggleStar,
   onNavigateToAdd,
@@ -52,22 +53,23 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   // ==========================================
   const SESSION_BATCH_SIZE = 3;
 
-  const [liteQueue, setLiteQueue] = useState<ExpressionCard[]>(() => {
+  const [liteQueueIds, setLiteQueueIds] = useState<string[]>(() => {
     const due = getDueCards(cards);
     const pool = due.length > 0 ? due : cards;
-    return pool.slice(0, SESSION_BATCH_SIZE);
+    return pool.slice(0, SESSION_BATCH_SIZE).map((c) => c.id);
   });
   const [liteIndex, setLiteIndex] = useState(0);
   const [completedInBatch, setCompletedInBatch] = useState(0);
   const [totalCompletedToday, setTotalCompletedToday] = useState(0);
   const [isBatchFinished, setIsBatchFinished] = useState(false);
 
-  const liteCard = liteQueue[liteIndex];
+  const liteCardId = liteQueueIds[liteIndex];
+  const liteCard = cards.find((c) => c.id === liteCardId);
 
   const validExamples = useMemo(() => {
     if (!liteCard) return [];
     if (liteCard.examples && liteCard.examples.length > 0) {
-      return liteCard.examples;
+      return liteCard.examples.slice(0, 2);
     }
     return [
       {
@@ -92,15 +94,17 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   const [evaluation, setEvaluation] = useState<SentenceEvaluationResult | null>(null);
   const [evalError, setEvalError] = useState<string | null>(null);
   const [revealedSolution, setRevealedSolution] = useState(false);
+  const [savedToHistory, setSavedToHistory] = useState(false);
 
+  const attemptRecordIdRef = useRef<string | null>(null);
   const recognitionRef = useRef<any>(null);
 
-  // Sync liteQueue if cards list updates (e.g., new cards added or migration)
+  // Sync liteQueueIds if cards list updates (e.g., new cards added)
   useEffect(() => {
-    if (liteQueue.length === 0 && cards.length > 0) {
+    if (liteQueueIds.length === 0 && cards.length > 0) {
       const due = getDueCards(cards);
       const pool = due.length > 0 ? due : cards;
-      setLiteQueue(pool.slice(0, SESSION_BATCH_SIZE));
+      setLiteQueueIds(pool.slice(0, SESSION_BATCH_SIZE).map((c) => c.id));
     }
   }, [cards.length]);
 
@@ -112,6 +116,8 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     setEvaluation(null);
     setEvalError(null);
     setRevealedSolution(false);
+    setSavedToHistory(false);
+    attemptRecordIdRef.current = null;
     setExampleIdx(0);
     setShowClue(true);
   }, [liteCard?.id]);
@@ -201,27 +207,42 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     setEvalError(null);
 
     try {
-      const res = await fetch('/api/evaluate-sentence', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          expression: liteCard.expression,
-          userSentence: userInput.trim(),
-          scenarioChinese: currentExample?.zh,
-          scenarioDescription: `${currentExample?.scene} - ${currentExample?.scenarioDescription || ''}`,
-        }),
+      const data = await postJson<SentenceEvaluationResult>('/api/evaluate-sentence', {
+        expression: liteCard.expression,
+        userSentence: userInput.trim(),
+        scenarioChinese: currentExample?.zh,
+        scenarioDescription: `${currentExample?.scene} - ${currentExample?.scenarioDescription || ''}`,
+        referenceEnglish: currentExample?.en,
       });
-
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || 'AI 评测响应较慢，请点击重试');
-      }
-
-      const data: SentenceEvaluationResult = await res.json();
       setEvaluation(data);
+
+      // Immediately persist evaluated sentence to library history (upsert by attempt ID)
+      const recordId = attemptRecordIdRef.current || `sent-rec-${Date.now()}`;
+      attemptRecordIdRef.current = recordId;
+      const record: UserSentenceRecord = {
+        id: recordId,
+        sentence: userInput.trim(),
+        promptScenario: `${currentExample?.scene} | ${currentExample?.zh}`,
+        score: data.score,
+        status: data.status,
+        isGrammaticallyCorrect: data.isGrammaticallyCorrect,
+        isCollocationNatural: data.isCollocationNatural,
+        isSentenceComplete: data.isSentenceComplete,
+        missingParts: data.missingParts,
+        feedback: data.feedback,
+        nativeAlternative: data.nativeAlternative,
+        alternativeAnalysis: data.alternativeAnalysis,
+        praisePoints: data.praisePoints,
+        createdAt: new Date().toISOString().split('T')[0],
+      };
+
+      if (onSaveSentence) {
+        onSaveSentence(liteCard.id, record);
+        setSavedToHistory(true);
+      }
     } catch (err: any) {
       console.error('Evaluate error:', err);
-      setEvalError(err?.message || '评测超时，请重试');
+      setEvalError(err?.message || '评测超时，请点击重试');
     } finally {
       setIsEvaluating(false);
     }
@@ -231,39 +252,14 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     if (!liteCard) return;
     stopSpeaking();
 
-    if (userInput.trim() && evaluation) {
-      const record: UserSentenceRecord = {
-        id: `sent-rec-${Date.now()}`,
-        sentence: userInput.trim(),
-        promptScenario: `${currentExample?.scene} | ${currentExample?.zh}`,
-        score: evaluation.score,
-        status: evaluation.status,
-        isGrammaticallyCorrect: evaluation.isGrammaticallyCorrect,
-        isCollocationNatural: evaluation.isCollocationNatural,
-        feedback: evaluation.feedback,
-        nativeAlternative: evaluation.nativeAlternative,
-        alternativeAnalysis: evaluation.alternativeAnalysis,
-        praisePoints: evaluation.praisePoints,
-        createdAt: new Date().toISOString(),
-      };
-
-      const updated = updateCardWithReview(liteCard, grade);
-      const withRecord: ExpressionCard = {
-        ...updated,
-        userSentences: [record, ...(updated.userSentences || [])],
-      };
-      onUpdateCard(withRecord);
-      if (onSaveSentence) onSaveSentence(liteCard.id, record);
-    } else {
-      const updated = updateCardWithReview(liteCard, grade);
-      onUpdateCard(updated);
-    }
+    const updated = updateCardWithReview(liteCard, grade);
+    onUpdateCard(updated);
 
     setCompletedInBatch((prev) => prev + 1);
     setTotalCompletedToday((prev) => prev + 1);
 
     const nextIdx = liteIndex + 1;
-    if (nextIdx >= liteQueue.length) {
+    if (nextIdx >= liteQueueIds.length) {
       setIsBatchFinished(true);
     } else {
       setLiteIndex(nextIdx);
@@ -272,12 +268,12 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
 
   const handleStartNextLiteBatch = () => {
     const due = getDueCards(cards);
-    const finishedIds = new Set(liteQueue.map((c) => c.id));
+    const finishedIds = new Set(liteQueueIds);
     const remainingDue = due.filter((c) => !finishedIds.has(c.id));
     const pool = remainingDue.length > 0 ? remainingDue : cards;
 
     const shuffled = [...pool].sort(() => 0.5 - Math.random());
-    setLiteQueue(shuffled.slice(0, SESSION_BATCH_SIZE));
+    setLiteQueueIds(shuffled.slice(0, SESSION_BATCH_SIZE).map((c) => c.id));
     setLiteIndex(0);
     setCompletedInBatch(0);
     setIsBatchFinished(false);
@@ -648,7 +644,6 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
             <CardView
               card={currentFlashCard}
               onToggleStar={onToggleStar}
-              onOpenSentenceModal={onOpenSentenceModal}
               currentIndex={flashIndex}
               totalCards={flashQueueIds.length}
             />
@@ -813,13 +808,13 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
           </span>
           <span className="text-stone-300 dark:text-stone-700">·</span>
           <span className="text-stone-500 font-mono">
-            {liteIndex + 1} / {liteQueue.length} 句
+            {liteIndex + 1} / {liteQueueIds.length} 句
           </span>
         </div>
 
         {/* 3-Step Dots */}
         <div className="flex items-center space-x-1.5">
-          {liteQueue.map((_, idx) => (
+          {liteQueueIds.map((_, idx) => (
             <div
               key={idx}
               className={`h-1.5 rounded-full transition-all duration-300 ${
@@ -853,6 +848,8 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
                 setExampleIdx((prev) => prev + 1);
                 setEvaluation(null);
                 setRevealedSolution(false);
+                setSavedToHistory(false);
+                attemptRecordIdRef.current = null;
               }}
               className="text-stone-400 hover:text-amber-700 dark:hover:text-amber-300 flex items-center space-x-1 transition-colors cursor-pointer"
               title="换一个生活场景"
@@ -955,7 +952,13 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
             {userInput.length > 0 && (
               <button
                 type="button"
-                onClick={() => setUserInput('')}
+                onClick={() => {
+                  setUserInput('');
+                  setEvaluation(null);
+                  setEvalError(null);
+                  setSavedToHistory(false);
+                  attemptRecordIdRef.current = null;
+                }}
                 className="absolute top-3.5 right-3.5 p-1 rounded-full text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 hover:bg-[#F3ECE1] dark:hover:bg-stone-800 transition-colors cursor-pointer"
                 title="清空"
               >
@@ -1014,11 +1017,17 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
           <div className="flex items-center justify-between pt-1">
             <button
               type="button"
-              onClick={() => setRevealedSolution(true)}
-              className="text-xs text-stone-500 hover:text-amber-800 dark:hover:text-amber-300 py-2 px-1 flex items-center space-x-1 cursor-pointer"
+              onClick={() => setRevealedSolution((prev) => !prev)}
+              className="text-xs text-stone-500 hover:text-amber-800 dark:hover:text-amber-300 py-2 px-1 flex items-center space-x-1 cursor-pointer transition-colors"
             >
               <HelpCircle className="w-3.5 h-3.5 text-stone-400" />
-              <span>想不到？直接看母语者怎么说</span>
+              <span>
+                {revealedSolution
+                  ? '收起原例句示范'
+                  : evaluation
+                  ? '想核对或参考？查看母语者原例句'
+                  : '想不到？直接看母语者怎么说'}
+              </span>
             </button>
 
             <button
@@ -1049,14 +1058,53 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
         {/* AI Evaluation */}
         {evaluation && (
           <div className="p-4 sm:p-5 rounded-2xl bg-[#FAF6F0] dark:bg-amber-950/25 border border-amber-200/80 dark:border-amber-900/60 space-y-3 animate-in fade-in relative z-10">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center space-x-2">
-                <span className={`text-base font-bold font-serif ${evaluation.score >= 90 ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-800 dark:text-amber-300'}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`text-base font-bold font-serif ${
+                    evaluation.score >= 90
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : evaluation.score >= 75
+                      ? 'text-amber-800 dark:text-amber-300'
+                      : 'text-rose-700 dark:text-rose-400'
+                  }`}
+                >
                   {evaluation.score} 分
                 </span>
-                <span className={`text-xs font-semibold ${evaluation.score >= 90 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}`}>
-                  {evaluation.score >= 90 ? '🌟 超地道运用！' : '✨ 表达很棒！'}
+                <span
+                  className={`text-xs font-semibold ${
+                    evaluation.score >= 90
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : evaluation.score >= 75
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {evaluation.score >= 90
+                    ? '🌟 超地道运用！'
+                    : evaluation.score >= 75
+                    ? '✨ 表达自然！'
+                    : '💡 仍需补全或完善'}
                 </span>
+
+                {evaluation.isSentenceComplete === false ? (
+                  <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/60">
+                    <AlertCircle className="w-3 h-3" />
+                    <span>语义未完整（已适当扣分）</span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60">
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>语义完整</span>
+                  </span>
+                )}
+
+                {savedToHistory && (
+                  <span className="inline-flex items-center space-x-1 text-[11px] font-medium text-stone-500 dark:text-stone-400">
+                    <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                    <span>已同步至词库历史造句</span>
+                  </span>
+                )}
               </div>
 
               <button
@@ -1065,9 +1113,23 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
                 className="inline-flex items-center space-x-1 text-xs text-amber-800 hover:text-amber-950 dark:text-amber-300 font-medium cursor-pointer"
               >
                 <Volume2 className="w-3.5 h-3.5" />
-                <span>听母语润色发音</span>
+                <span>听完整润色发音</span>
               </button>
             </div>
+
+            {evaluation.missingParts && evaluation.missingParts.length > 0 && (
+              <div className="p-3 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/80 dark:border-rose-900/50 space-y-1">
+                <div className="text-[11px] font-bold text-rose-800 dark:text-rose-300 flex items-center space-x-1">
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  <span>对照情境例句 · 遗漏内容提醒：</span>
+                </div>
+                <ul className="list-disc list-inside text-xs text-rose-700 dark:text-rose-200 space-y-0.5">
+                  {evaluation.missingParts.map((part, idx) => (
+                    <li key={idx}>{part}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             <p className="text-xs text-stone-600 dark:text-stone-300 leading-relaxed">
               {evaluation.feedback}
@@ -1075,30 +1137,45 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
 
             <div className="p-3 rounded-xl bg-[#FFFEFA] dark:bg-stone-900/80 border border-[#EAE2D6] dark:border-amber-900/50 space-y-1">
               <div className="text-[10px] uppercase tracking-wider font-bold text-amber-800 dark:text-amber-400">
-                母语者地道润色：
+                母语者完整地道润色：
               </div>
               <p className="text-sm font-serif font-semibold text-stone-900 dark:text-stone-100 italic">
                 "{evaluation.nativeAlternative}"
               </p>
+              {evaluation.alternativeAnalysis && (
+                <p className="text-[11px] text-stone-500 dark:text-stone-400 pt-1">
+                  💡 {evaluation.alternativeAnalysis}
+                </p>
+              )}
             </div>
           </div>
         )}
 
-        {/* Peek Model Sentence */}
-        {revealedSolution && !evaluation && (
+        {/* Peek Model Sentence (Always accessible alongside AI Evaluation, toggleable) */}
+        {revealedSolution && (
           <div className="p-4 sm:p-5 rounded-2xl bg-[#FAF6F0] dark:bg-stone-800/60 border border-[#EAE2D6] dark:border-stone-700 space-y-3 animate-in fade-in relative z-10">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-bold text-amber-800 dark:text-amber-400">
-                📖 母语者真实表达：
+                📖 母语者真实表达（对照例句）：
               </span>
-              <button
-                type="button"
-                onClick={() => speakEnglish(currentExample?.en || liteCard.expression)}
-                className="inline-flex items-center space-x-1 text-xs text-amber-800 hover:text-amber-950 dark:text-amber-300 font-medium cursor-pointer"
-              >
-                <Volume2 className="w-3.5 h-3.5" />
-                <span>听原声朗读</span>
-              </button>
+              <div className="flex items-center space-x-3">
+                <button
+                  type="button"
+                  onClick={() => speakEnglish(currentExample?.en || liteCard.expression)}
+                  className="inline-flex items-center space-x-1 text-xs text-amber-800 hover:text-amber-950 dark:text-amber-300 font-medium cursor-pointer"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  <span>听原声朗读</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRevealedSolution(false)}
+                  className="inline-flex items-center space-x-0.5 text-xs text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 cursor-pointer"
+                >
+                  <ChevronUp className="w-3.5 h-3.5" />
+                  <span>收起</span>
+                </button>
+              </div>
             </div>
 
             <p className="text-base font-serif font-bold text-stone-900 dark:text-stone-100 italic">

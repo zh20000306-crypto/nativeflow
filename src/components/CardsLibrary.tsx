@@ -5,7 +5,7 @@ import {
   Star,
   Volume2,
   Clock,
-  PenTool,
+  History,
   Download,
   Upload,
   Trash2,
@@ -25,7 +25,7 @@ import { isDue } from '../utils/srs';
 interface CardsLibraryProps {
   cards: ExpressionCard[];
   onSelectCard: (card: ExpressionCard) => void;
-  onOpenSentenceModal: (card: ExpressionCard) => void;
+  onOpenCardHistory: (card: ExpressionCard) => void;
   onToggleStar: (id: string) => void;
   onDeleteCard: (id: string) => void;
   onImportCards: (cards: ExpressionCard[]) => void;
@@ -35,7 +35,7 @@ interface CardsLibraryProps {
 export const CardsLibrary: React.FC<CardsLibraryProps> = ({
   cards,
   onSelectCard,
-  onOpenSentenceModal,
+  onOpenCardHistory,
   onToggleStar,
   onDeleteCard,
   onImportCards,
@@ -135,6 +135,7 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
         .map((col) => `• <b>${col.phrase}</b>: ${col.translation}`)
         .join('<br>');
       const examplesHtml = (c.examples || [])
+        .slice(0, 2)
         .map((ex) => `<i>"${ex.en}"</i><br>${ex.zh}`)
         .join('<br><br>');
       const sentencesHtml = (c.userSentences || [])
@@ -195,6 +196,7 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
         .join('; ')
         .replace(/"/g, '""')}"`,
       `"${(c.examples || [])
+        .slice(0, 2)
         .map((ex) => `${ex.en} (${ex.zh})`)
         .join('; ')
         .replace(/"/g, '""')}"`,
@@ -605,16 +607,25 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
 
                   <div className="flex items-center space-x-2">
                     <button
-                      onClick={() => onOpenSentenceModal(card)}
-                      className="px-2.5 py-1 rounded-lg bg-[#F6EBDA] dark:bg-amber-950/40 text-[#8A4B0F] dark:text-amber-300 hover:bg-[#EFE0C9] dark:hover:bg-amber-900/60 font-medium flex items-center space-x-1 cursor-pointer"
+                      type="button"
+                      onClick={() => onOpenCardHistory(card)}
+                      className={`px-2.5 py-1 rounded-lg font-medium flex items-center space-x-1 cursor-pointer transition-colors whitespace-nowrap ${
+                        (card.userSentences?.length || 0) > 0
+                          ? 'bg-[#F6EBDA] dark:bg-amber-950/40 text-[#8A4B0F] dark:text-amber-300 hover:bg-[#EFE0C9] dark:hover:bg-amber-900/60'
+                          : 'bg-[#FAF6F0] dark:bg-stone-800/70 text-stone-600 dark:text-stone-400 hover:bg-[#F3ECE1] dark:hover:bg-stone-800 border border-[#EAE2D6] dark:border-stone-700'
+                      }`}
+                      title="查看该表达在复习页面造过的历史句子"
                     >
-                      <PenTool className="w-3 h-3" />
-                      <span>造句</span>
+                      <History className="w-3 h-3" />
+                      <span className="tabular-nums">
+                        历史造句 ({card.userSentences?.length || 0})
+                      </span>
                     </button>
 
                     <button
+                      type="button"
                       onClick={() => onSelectCard(card)}
-                      className="px-2.5 py-1 rounded-lg bg-[#F3ECE1] dark:bg-stone-800 text-stone-700 dark:text-stone-300 hover:bg-[#EAE2D6] font-medium cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg bg-[#F3ECE1] dark:bg-stone-800 text-stone-700 dark:text-stone-300 hover:bg-[#EAE2D6] font-medium cursor-pointer whitespace-nowrap"
                     >
                       详情
                     </button>

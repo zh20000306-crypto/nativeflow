@@ -1,5 +1,5 @@
-import { GoogleGenAI, Type } from "@google/genai";
-import express, { Request, Response } from "express";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import express, { NextFunction, Request, Response } from "express";
 import path from "path";
 import dotenv from "dotenv";
 
@@ -31,18 +31,27 @@ const ttsCache = new Map<string, string>();
 
 // Candidate models prioritizing currently available & low-latency models
 const CANDIDATE_MODELS = [
-  "gemini-3.1-flash-lite", // Consistently fast (sub-2s) & healthy
-  "gemini-3.8-flash",      // Backup
-  "gemini-flash-latest",   // Fallback
+  "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
 ];
 
-// Helper with generous timeout (18s) to prevent artificial aborts
+// Helper with 12s timeout per model so total worst-case stays under gateway timeout
 function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMsg: string): Promise<T> {
   let timer: NodeJS.Timeout;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(timeoutMsg)), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function extractJsonText(raw?: string): string {
+  if (!raw) return "{}";
+  const trimmed = raw.trim();
+  const fenceMatch = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenceMatch && fenceMatch[1]) {
+    return fenceMatch[1].trim();
+  }
+  return trimmed;
 }
 
 async function generateContentWithRetryAndFallback(params: {
@@ -53,14 +62,18 @@ async function generateContentWithRetryAndFallback(params: {
 
   for (const model of CANDIDATE_MODELS) {
     try {
+      const modelConfig = { ...(params.config || {}) };
+      if (model === "gemini-4-hydrogen" && !modelConfig.thinkingConfig) {
+        modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
       const response = await withTimeout(
         ai.models.generateContent({
           model,
           contents: params.contents,
-          config: params.config,
+          config: modelConfig,
         }),
-        18000,
-        `Model ${model} timed out after 18s`
+        12000,
+        `Model ${model} timed out after 12s`
       );
       return response;
     } catch (err: any) {
@@ -113,7 +126,7 @@ app.post("/api/analyze-expression", async (req: Request, res: Response) => {
       return res.status(400).json({ error: "Missing or invalid expression" });
     }
 
-    const cacheKey = `v8_pure_life_${expression.toLowerCase().trim()}_${(contextHint || "").toLowerCase().trim()}`;
+    const cacheKey = `v9_2examples_${expression.toLowerCase().trim()}_${(contextHint || "").toLowerCase().trim()}`;
     if (analysisCache.has(cacheKey)) {
       const cached = analysisCache.get(cacheKey);
       if (
@@ -145,7 +158,7 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
 - level: CEFR (e.g. "A2", "B1", "B2", "C1", "C2")
 - nuance: 2-3 sentence Chinese explanation of WHEN and WHY native speakers use this expression in everyday life, tone, emotion, and subtle differences
 - collocations: 2-3 high-frequency everyday collocations, each MUST be an object with keys "phrase" and "translation", e.g. [{"phrase": "...", "translation": "..."}]
-- examples: Provide 3 vivid, natural EVERYDAY LIFE scenarios where native speakers actually say "${expression}" in daily life (e.g. hanging out with friends, weekend trips, dining/coffee, shopping, family/home life, pets, weather, or fitness). STRICT RULE: DO NOT generate corporate, coding, meeting, finance, or office examples unless the user's Context hint explicitly requests workplace. Each scenario MUST be an object with:
+- examples: Provide 2 vivid, most high-frequency EVERYDAY LIFE scenarios where native speakers actually say "${expression}" in daily life (e.g. hanging out with friends, weekend trips, dining/coffee, shopping, family/home life, pets, weather, or fitness). STRICT RULE: DO NOT generate corporate, coding, meeting, finance, or office examples unless the user's Context hint explicitly requests workplace. Each scenario MUST be an object with:
   * "scene": specific daily-life scene tag in format "[生活场景 / 具体情境]" (e.g. "[朋友聚会 / 周末约饭]", "[居家生活 / 晚间放松]", "[出门旅行 / 突发状况]")
   * "scenarioDescription": 1 concise sentence in Chinese explaining when/why native speakers use it in this everyday life situation (e.g. "周末在家大扫除或逛街走累了，轻松提议今天就先到这儿去休息时")
   * "en": an authentic, natural, spoken/conversational English sentence demonstrating natural usage in that exact everyday life scenario
@@ -159,7 +172,7 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
       },
     });
 
-    const parsed = JSON.parse(response.text || "{}");
+    const parsed = JSON.parse(extractJsonText(response.text));
 
     // Normalize collocations
     parsed.collocations = (Array.isArray(parsed.collocations) ? parsed.collocations : []).map((item: any) => {
@@ -188,7 +201,7 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
       ];
     }
 
-    // Normalize examples with 2-3 most typical application scenarios
+    // Normalize examples with 2 highest-frequency typical application scenarios
     parsed.examples = (Array.isArray(parsed.examples) ? parsed.examples : []).map((eg: any) => {
       if (typeof eg === 'string') {
         const parenMatch = eg.match(/^(.*?)\s*[\(（](.*?)[\)）]\s*$/);
@@ -203,7 +216,7 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
         scene: eg?.scene || eg?.category || eg?.tag || '真实语境',
         scenarioDescription: eg?.scenarioDescription || eg?.description || eg?.context || '',
       };
-    }).filter((e: any) => e.en).slice(0, 3);
+    }).filter((e: any) => e.en).slice(0, 2);
 
     if (parsed.examples.length === 0) {
       parsed.examples = [
@@ -266,7 +279,7 @@ Return ONLY a valid JSON object:
       },
     });
 
-    const parsed = JSON.parse(response.text || "{}");
+    const parsed = JSON.parse(extractJsonText(response.text));
     return res.json(parsed);
   } catch (error: any) {
     console.error("Error generating scenarios:", error);
@@ -325,7 +338,7 @@ Provide a structured linguistic and phonetic breakdown in strict JSON:
       },
     });
 
-    const parsed = JSON.parse(response.text || "{}");
+    const parsed = JSON.parse(extractJsonText(response.text));
 
     // Defensive formatting
     if (!Array.isArray(parsed.tokens)) {
@@ -401,7 +414,7 @@ Return strictly structured JSON:
       },
     });
 
-    const parsed = JSON.parse(response.text || "{}");
+    const parsed = JSON.parse(extractJsonText(response.text));
     if (!parsed.word) parsed.word = cleanWord;
     if (!parsed.lemma) parsed.lemma = cleanWord;
     if (!Array.isArray(parsed.definitions)) parsed.definitions = [];
@@ -477,73 +490,141 @@ app.post("/api/tts", async (req: Request, res: Response) => {
   }
 });
 
-// Endpoint: Evaluate user sentence (Free-form, no scenario constraints)
+// Endpoint: Evaluate user sentence (with scenario & reference example completeness check)
 app.post("/api/evaluate-sentence", async (req: Request, res: Response) => {
   try {
-    const { expression, userSentence, scenarioChinese, scenarioDescription } = req.body;
+    const {
+      expression,
+      userSentence,
+      scenarioChinese,
+      scenarioDescription,
+      referenceEnglish,
+    } = req.body;
     if (!expression || !userSentence) {
       return res.status(400).json({ error: "Missing expression or userSentence" });
     }
 
-    const cacheKey = `v6_scene_${expression.toLowerCase().trim()}:::${userSentence.toLowerCase().trim()}:::${(scenarioChinese || "").slice(0, 30)}`;
+    const cacheKey = `v7_complete_${expression.toLowerCase().trim()}:::${userSentence.toLowerCase().trim()}:::${(scenarioChinese || "").slice(0, 40)}:::${(referenceEnglish || "").slice(0, 40)}`;
     if (evaluationCache.has(cacheKey)) {
       return res.json(evaluationCache.get(cacheKey));
     }
 
+    const hasScenarioTarget = Boolean(
+      (scenarioChinese && String(scenarioChinese).trim()) ||
+        (referenceEnglish && String(referenceEnglish).trim())
+    );
+
     const prompt = `You are a world-class bilingual native English speaking and writing coach.
 Target English expression to practice: "${expression}"
-User's self-composed sentence: "${userSentence}"
-${scenarioChinese ? `Target Real-Life Chinese Situation/Intent: "${scenarioChinese}"` : ""}
+User's submitted input: "${userSentence}"
+${scenarioChinese ? `Target Real-Life Chinese Meaning/Prompt (用户本应表达的完整意思): "${scenarioChinese}"` : ""}
+${referenceEnglish ? `Reference Native Example Sentence (标准参考例句): "${referenceEnglish}"` : ""}
 ${scenarioDescription ? `Situational Background: "${scenarioDescription}"` : ""}
 
 TASK & GOAL:
-The user is practicing whether they can naturally recall and evoke "${expression}" when encountering this real-life communication scenario: "我会不会在这个场景想到并用它？"
-1. Evaluate whether the user's sentence naturally conveys the communicative intent of the scenario and whether "${expression}" is used accurately.
-2. In the Chinese feedback, specifically comment on situational fit (情境契合度) and expression evocation (在真实情境中是否自然想到并运用).
-3. Polish and elevate the user's sentence into an authentic, highly natural native speaker version ("nativeAlternative"), strictly based on what they expressed.
+The user is practicing whether they can naturally recall and evoke "${expression}" in a real-life scenario: "我会不会在这个场景想到并用它？"
 
-CRITICAL INSTRUCTION - TARGET EXPRESSION MUST BE PRESERVED IN REWRITE:
-1. The student is deliberately practicing the target expression: "${expression}".
-2. In "nativeAlternative" (母语者润色版本), YOU MUST KEEP AND USE THE EXACT TARGET EXPRESSION "${expression}" (natural grammatical conjugations like past tense, gerund, or 3rd-person singular are allowed, e.g. "hooked up", "hooking up").
-3. NEVER REPLACE OR SUBSTITUTE "${expression}" WITH ANY SYNONYM (e.g. if the target is "hook up", DO NOT substitute it with "meet with", "meet", "hang out", or "catch up"; if it is "call it a day", DO NOT substitute with "wrap up" or "stop"; if it is "cut corners", DO NOT substitute with "take shortcuts").
-4. Polish and optimize the surrounding syntax, collocations, rhythm, and natural conversational tone to elevate the user's sentence to native level.
+${
+  hasScenarioTarget
+    ? `1. STRICT COMPLETENESS CHECK AGAINST EXAMPLE & SCENARIO:
+Compare the user's input semantically against BOTH the Target Chinese Meaning ("${scenarioChinese || ""}") and the Reference Native Example ("${referenceEnglish || ""}").
+- Check if the user expressed the COMPLETE core meaning (all key clauses, cause/effect, conditions, subject/action, or details from the scenario) OR if they only typed a short fragment / isolated phrase (e.g. just "${expression}") or left out part of the scenario's meaning.
+- If the user omitted part of the meaning or only wrote a fragment:
+  * Set "isSentenceComplete": false.
+  * List each omitted part specifically in Chinese in "missingParts" (e.g. ["缺少前提情境或动作背景", "漏掉了后半句的原因/结果"]).
+  * Deduct points from "score":
+    - Fragment / only typed the target phrase without a full sentence: score <= 55, status = "needs_work".
+    - Missing a major clause or half the meaning: score between 55 and 74, status = "needs_work" or "minor_slip".
+    - Missing a minor detail/modifier: score between 75 and 86, status = "minor_slip" or "natural".
+  * Clearly point out the exact omissions in Chinese in "feedback".
+- If the user conveyed the full meaning accurately (even using different valid wording or structure than the reference example):
+  * Set "isSentenceComplete": true and "missingParts": [].`
+    : `1. SENTENCE COMPLETENESS CHECK:
+Check whether the user wrote a complete, meaningful sentence (not just an isolated fragment/word). If it is only an isolated fragment, set "isSentenceComplete": false, add a Chinese note in "missingParts", and deduct points (score <= 60).`
+}
 
-Evaluation criteria:
-1. Did the user use "${expression}" correctly and naturally to meet the situational intent?
-2. Grammar, tense, prepositions, and punctuation correctness.
-3. Natural native phrasing, flow, and conciseness.
+2. EXPRESSION & GRAMMAR CHECK:
+Evaluate whether "${expression}" is used accurately and naturally, along with grammar, tense, and collocations.
 
-Respond ONLY with a valid JSON object matching this exact format:
-{
-  "score": 95,
-  "status": "perfect",
-  "isGrammaticallyCorrect": true,
-  "isCollocationNatural": true,
-  "feedback": "2-3 sentences of supportive Chinese coaching feedback explaining what was expressed well, how well it fits the scenario, and tips for speaking it naturally",
-  "nativeAlternative": "One authentic, highly natural native speaker rewrite that MUST explicitly keep and use '${expression}'",
-  "alternativeAnalysis": "1-2 sentences in Chinese explaining how the sentence was optimized into native flow while preserving '${expression}' in this real-life scene",
-  "praisePoints": ["情境契合", "表达地道"]
-}`;
+3. COMPLETE NATIVE POLISH ("nativeAlternative"):
+CRITICAL INSTRUCTION - TARGET EXPRESSION MUST BE PRESERVED AND MEANING MUST BE COMPLETE:
+- In "nativeAlternative" (母语者润色版本), YOU MUST KEEP AND USE THE EXACT TARGET EXPRESSION "${expression}" (natural grammatical conjugations like past tense, gerund, or 3rd-person singular are allowed).
+- NEVER REPLACE OR SUBSTITUTE "${expression}" WITH ANY SYNONYM.
+- If the user's sentence was incomplete or missed parts of the Chinese prompt/reference example, "nativeAlternative" MUST be a COMPLETE, natural native sentence that covers the FULL intended scenario meaning while preserving "${expression}".
+
+Return ONLY valid JSON matching the schema.`;
 
     const response = await generateContentWithRetryAndFallback({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            score: { type: Type.INTEGER },
+            status: { type: Type.STRING },
+            isGrammaticallyCorrect: { type: Type.BOOLEAN },
+            isCollocationNatural: { type: Type.BOOLEAN },
+            isSentenceComplete: { type: Type.BOOLEAN },
+            missingParts: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            feedback: { type: Type.STRING },
+            nativeAlternative: { type: Type.STRING },
+            alternativeAnalysis: { type: Type.STRING },
+            praisePoints: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+          },
+          required: [
+            "score",
+            "status",
+            "isGrammaticallyCorrect",
+            "isCollocationNatural",
+            "isSentenceComplete",
+            "missingParts",
+            "feedback",
+            "nativeAlternative",
+            "alternativeAnalysis",
+            "praisePoints",
+          ],
+        },
       },
     });
 
-    const parsed = JSON.parse(response.text || "{}");
+    const parsed = JSON.parse(extractJsonText(response.text));
+
+    const validStatuses = new Set(["perfect", "natural", "minor_slip", "needs_work"]);
+    const isComplete = typeof parsed.isSentenceComplete === "boolean" ? parsed.isSentenceComplete : true;
+    const missingParts = Array.isArray(parsed.missingParts)
+      ? parsed.missingParts.filter((item: any) => typeof item === "string" && item.trim().length > 0)
+      : [];
+
+    const rawScore = typeof parsed.score === "number" ? Math.max(0, Math.min(100, Math.round(parsed.score))) : 85;
+    const computedStatus = validStatuses.has(parsed.status)
+      ? parsed.status
+      : rawScore >= 90
+      ? "perfect"
+      : rawScore >= 78
+      ? "natural"
+      : rawScore >= 65
+      ? "minor_slip"
+      : "needs_work";
 
     // Ensure fallback defaults so frontend never breaks
     const safeResult = {
-      score: typeof parsed.score === "number" ? parsed.score : 85,
-      status: parsed.status || "natural",
+      score: rawScore,
+      status: computedStatus,
       isGrammaticallyCorrect: parsed.isGrammaticallyCorrect ?? true,
       isCollocationNatural: parsed.isCollocationNatural ?? true,
+      isSentenceComplete: isComplete,
+      missingParts,
       feedback: parsed.feedback || "造句地道自然，用词准确契合语境。",
-      nativeAlternative: parsed.nativeAlternative || userSentence,
+      nativeAlternative: parsed.nativeAlternative || referenceEnglish || userSentence,
       alternativeAnalysis: parsed.alternativeAnalysis || "母语者常用更加地道轻盈的口语搭配。",
-      praisePoints: Array.isArray(parsed.praisePoints) && parsed.praisePoints.length > 0 ? parsed.praisePoints : ["语境贴切", "语法通顺"],
+      praisePoints: Array.isArray(parsed.praisePoints) && parsed.praisePoints.length > 0 ? parsed.praisePoints : ["积极产出练习"],
     };
 
     evaluationCache.set(cacheKey, safeResult);
@@ -598,7 +679,7 @@ Respond ONLY with valid JSON:
       },
     });
 
-    const parsed = JSON.parse(response.text || "{}");
+    const parsed = JSON.parse(extractJsonText(response.text));
     const exprNames = expressions.map((e: any) => (typeof e === 'string' ? e : e.expression));
     const fallbackZh =
       exprNames.length >= 2
@@ -704,7 +785,7 @@ Respond ONLY with valid JSON:
       },
     });
 
-    const parsed = JSON.parse(response.text || "{}");
+    const parsed = JSON.parse(extractJsonText(response.text));
 
     // Defensive mapping for expressionFeedbacks
     const expressionFeedbacks = expressions.map((expr: string) => {
@@ -760,6 +841,21 @@ Respond ONLY with valid JSON:
     const friendlyError = parseErrorMessage(error);
     return res.status(503).json({ error: friendlyError });
   }
+});
+
+// Ensure unmatched /api/* routes and Express errors on /api/* always return JSON (never SPA HTML)
+app.use("/api", (_req: Request, res: Response) => {
+  return res.status(404).json({ error: "API route not found" });
+});
+
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  if (req.path.startsWith("/api")) {
+    console.error("Unhandled API error:", err);
+    return res.status(err?.status || 500).json({
+      error: parseErrorMessage(err),
+    });
+  }
+  return next(err);
 });
 
 const isProd = process.env.NODE_ENV === "production";

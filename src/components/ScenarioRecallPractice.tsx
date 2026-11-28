@@ -17,9 +17,11 @@ import {
   MessageSquare,
   Award,
   Zap,
+  ChevronUp,
 } from 'lucide-react';
 import { ExpressionCard, ExampleSentence, ReviewGrade, SentenceEvaluationResult, UserSentenceRecord } from '../types/card';
 import { speakEnglish, stopSpeaking } from '../utils/audio';
+import { postJson } from '../utils/api';
 import { calculateNextReview, updateCardWithReview } from '../utils/srs';
 
 interface ScenarioRecallPracticeProps {
@@ -40,7 +42,7 @@ export const ScenarioRecallPractice: React.FC<ScenarioRecallPracticeProps> = ({
   // Scenario selection for this card
   const validExamples: ExampleSentence[] =
     card.examples && card.examples.length > 0
-      ? card.examples
+      ? card.examples.slice(0, 2)
       : [
           {
             scene: `[${card.register || '真实生活'} / 典型沟通]`,
@@ -168,23 +170,13 @@ export const ScenarioRecallPractice: React.FC<ScenarioRecallPracticeProps> = ({
     setEvalError(null);
 
     try {
-      const res = await fetch('/api/evaluate-sentence', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          expression: card.expression,
-          userSentence: userInput.trim(),
-          scenarioChinese: currentExample.zh,
-          scenarioDescription: `${currentExample.scene} - ${currentExample.scenarioDescription || ''}`,
-        }),
+      const data = await postJson<SentenceEvaluationResult>('/api/evaluate-sentence', {
+        expression: card.expression,
+        userSentence: userInput.trim(),
+        scenarioChinese: currentExample.zh,
+        scenarioDescription: `${currentExample.scene} - ${currentExample.scenarioDescription || ''}`,
+        referenceEnglish: currentExample.en,
       });
-
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || 'AI 评测服务响应较慢，请点击重试');
-      }
-
-      const data: SentenceEvaluationResult = await res.json();
       setEvaluation(data);
     } catch (err: any) {
       console.error('Evaluate sentence error:', err);
@@ -194,10 +186,13 @@ export const ScenarioRecallPractice: React.FC<ScenarioRecallPracticeProps> = ({
     }
   };
 
-  // Surrender / Show Native Model Sentence
+  // Surrender / Toggle Native Model Sentence
   const handleSurrender = () => {
-    setSurrendered(true);
-    setShowClue(true);
+    setSurrendered((prev) => {
+      const next = !prev;
+      if (next) setShowClue(true);
+      return next;
+    });
   };
 
   // Handle grade and advance to next card
@@ -215,6 +210,8 @@ export const ScenarioRecallPractice: React.FC<ScenarioRecallPracticeProps> = ({
         status: evaluation.status,
         isGrammaticallyCorrect: evaluation.isGrammaticallyCorrect,
         isCollocationNatural: evaluation.isCollocationNatural,
+        isSentenceComplete: evaluation.isSentenceComplete,
+        missingParts: evaluation.missingParts,
         feedback: evaluation.feedback,
         nativeAlternative: evaluation.nativeAlternative,
         alternativeAnalysis: evaluation.alternativeAnalysis,
@@ -470,10 +467,16 @@ export const ScenarioRecallPractice: React.FC<ScenarioRecallPracticeProps> = ({
             <button
               type="button"
               onClick={handleSurrender}
-              className="text-xs text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 py-2.5 px-3 rounded-xl hover:bg-[#F3ECE1] dark:hover:bg-stone-800 transition-colors flex items-center space-x-1.5 cursor-pointer"
+              className="text-xs text-stone-500 hover:text-amber-800 dark:hover:text-amber-300 py-2.5 px-3 rounded-xl hover:bg-[#F3ECE1] dark:hover:bg-stone-800 transition-colors flex items-center space-x-1.5 cursor-pointer"
             >
               <HelpCircle className="w-3.5 h-3.5" />
-              <span>一时想不到？查看母语者真实例句</span>
+              <span>
+                {surrendered
+                  ? '收起母语者真实例句'
+                  : evaluation
+                  ? '想核对或参考？查看母语者真实例句'
+                  : '一时想不到？查看母语者真实例句'}
+              </span>
             </button>
 
             <div className="flex items-center space-x-3">
@@ -514,23 +517,36 @@ export const ScenarioRecallPractice: React.FC<ScenarioRecallPracticeProps> = ({
                 className={`w-12 h-12 rounded-2xl flex items-center justify-center font-bold text-lg font-serif ${
                   evaluation.score >= 90
                     ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-300/60'
-                    : evaluation.score >= 80
+                    : evaluation.score >= 75
                     ? 'bg-[#F6EBDA] text-[#8A4B0F] dark:bg-amber-950/60 dark:text-amber-300 border border-amber-300/60'
-                    : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-300/60'
+                    : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 border border-rose-300/60'
                 }`}
               >
                 {evaluation.score}
               </div>
 
               <div>
-                <div className="text-sm font-bold text-stone-900 dark:text-stone-100 flex items-center space-x-1.5">
+                <div className="text-sm font-bold text-stone-900 dark:text-stone-100 flex flex-wrap items-center gap-2">
                   <span>
-                    {evaluation.score >= 90
+                    {evaluation.isSentenceComplete === false
+                      ? '📝 语义尚有遗漏，已扣分并给出完整润色'
+                      : evaluation.score >= 90
                       ? '🌟 超地道！情境唤醒与运用极为出色'
                       : evaluation.score >= 80
                       ? '✨ 表达自然！准确把握了情境意图'
                       : '💡 表达意图已传达，仍有更地道的母语习惯'}
                   </span>
+                  {evaluation.isSentenceComplete === false ? (
+                    <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/60">
+                      <AlertCircle className="w-3 h-3" />
+                      <span>语义未完整</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60">
+                      <CheckCircle2 className="w-3 h-3" />
+                      <span>语义完整</span>
+                    </span>
+                  )}
                 </div>
                 <div className="text-xs text-stone-400 mt-0.5">
                   AI 语境教练已针对「{currentExample.scene}」给出深度指导
@@ -553,6 +569,21 @@ export const ScenarioRecallPractice: React.FC<ScenarioRecallPracticeProps> = ({
             )}
           </div>
 
+          {/* Missing Parts Alert */}
+          {evaluation.missingParts && evaluation.missingParts.length > 0 && (
+            <div className="p-4 rounded-2xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/80 dark:border-rose-900/50 space-y-1.5">
+              <div className="text-xs font-bold text-rose-800 dark:text-rose-300 flex items-center space-x-1.5">
+                <AlertCircle className="w-4 h-4" />
+                <span>对照情境例句 · 遗漏内容提醒：</span>
+              </div>
+              <ul className="list-disc list-inside text-xs sm:text-sm text-rose-700 dark:text-rose-200 space-y-1">
+                {evaluation.missingParts.map((part, idx) => (
+                  <li key={idx}>{part}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {/* Coaching Feedback */}
           <div className="space-y-2">
             <div className="text-xs font-bold text-stone-500 uppercase tracking-wider">
@@ -568,7 +599,7 @@ export const ScenarioRecallPractice: React.FC<ScenarioRecallPracticeProps> = ({
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-[#8A4B0F] dark:text-amber-300 uppercase tracking-wider flex items-center space-x-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
-                <span>母语者地道润色 (Native Polish · 必须保留目标表达)</span>
+                <span>母语者完整地道润色 (Native Polish · 必须保留目标表达)</span>
               </span>
 
               <button
@@ -594,22 +625,32 @@ export const ScenarioRecallPractice: React.FC<ScenarioRecallPracticeProps> = ({
         </div>
       )}
 
-      {/* Surrendered Model Sentence View */}
-      {surrendered && !evaluation && (
+      {/* Surrendered Model Sentence View (Always accessible alongside AI Evaluation, toggleable) */}
+      {surrendered && (
         <div className="bg-[#FFFEFA] dark:bg-stone-900 rounded-3xl p-6 sm:p-8 border border-[#EAE2D6] dark:border-stone-800 shadow-sm space-y-4 animate-in fade-in">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-bold text-[#8A4B0F] dark:text-amber-400 uppercase tracking-wider">
               📖 母语者真实表达示范 (Native Speaker Model)
             </span>
 
-            <button
-              type="button"
-              onClick={() => speakEnglish(currentExample.en)}
-              className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium transition-colors cursor-pointer shadow-xs"
-            >
-              <Volume2 className="w-3.5 h-3.5" />
-              <span>听母语原声</span>
-            </button>
+            <div className="flex items-center space-x-2">
+              <button
+                type="button"
+                onClick={() => speakEnglish(currentExample.en)}
+                className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium transition-colors cursor-pointer shadow-xs"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                <span>听母语原声</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSurrendered(false)}
+                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-xl bg-[#F3ECE1] hover:bg-[#EAE2D6] dark:bg-stone-800 dark:hover:bg-stone-700 text-stone-600 dark:text-stone-300 text-xs font-medium transition-colors cursor-pointer"
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+                <span>收起</span>
+              </button>
+            </div>
           </div>
 
           <div className="p-4 rounded-2xl bg-[#FAF6F0] dark:bg-stone-800/50 border border-[#EAE2D6] dark:border-stone-800 space-y-2">

@@ -19,6 +19,8 @@ export interface UserSentenceRecord {
   status: 'perfect' | 'natural' | 'minor_slip' | 'needs_work';
   isGrammaticallyCorrect: boolean;
   isCollocationNatural: boolean;
+  isSentenceComplete?: boolean;
+  missingParts?: string[];
   feedback: string;
   nativeAlternative: string;
   alternativeAnalysis: string;
@@ -72,6 +74,8 @@ export interface SentenceEvaluationResult {
   status: 'perfect' | 'natural' | 'minor_slip' | 'needs_work';
   isGrammaticallyCorrect: boolean;
   isCollocationNatural: boolean;
+  isSentenceComplete?: boolean;
+  missingParts?: string[];
   feedback: string;
   nativeAlternative: string;
   alternativeAnalysis: string;

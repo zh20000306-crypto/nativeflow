@@ -26,6 +26,7 @@ import {
   UserSentenceRecord,
 } from '../types/card';
 import { speakEnglish } from '../utils/audio';
+import { postJson } from '../utils/api';
 import { formatDate } from '../utils/srs';
 import { SentenceAnalysisModal } from './SentenceAnalysisModal';
 
@@ -61,6 +62,7 @@ export const ComboSentenceChallenge: React.FC<ComboSentenceChallengeProps> = ({
   const [comboScenario, setComboScenario] = useState<ComboScenario | null>(null);
   const [isLoadingScenario, setIsLoadingScenario] = useState(false);
   const [showModelEnglish, setShowModelEnglish] = useState(false);
+  const comboAttemptPrefixRef = React.useRef<string>(`combo-sent-${Date.now()}`);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -80,21 +82,14 @@ export const ComboSentenceChallenge: React.FC<ComboSentenceChallengeProps> = ({
     setIsLoadingScenario(true);
     setShowModelEnglish(false);
     try {
-      const res = await fetch('/api/generate-combo-scenario', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          expressions: targetCards.map((c) => ({
-            expression: c.expression,
-            chineseMeaning: c.chineseMeaning,
-            register: c.register,
-          })),
-        }),
+      const data = await postJson<ComboScenario>('/api/generate-combo-scenario', {
+        expressions: targetCards.map((c) => ({
+          expression: c.expression,
+          chineseMeaning: c.chineseMeaning,
+          register: c.register,
+        })),
       });
-      if (res.ok) {
-        const data: ComboScenario = await res.json();
-        setComboScenario(data);
-      }
+      setComboScenario(data);
     } catch (err) {
       console.warn('Failed to fetch combo scenario:', err);
     } finally {
@@ -124,6 +119,7 @@ export const ComboSentenceChallenge: React.FC<ComboSentenceChallengeProps> = ({
     setEvaluation(null);
     setErrorMsg(null);
     setHasSaved(false);
+    comboAttemptPrefixRef.current = `combo-sent-${Date.now()}`;
     fetchComboScenario(sampled);
   };
 
@@ -144,6 +140,7 @@ export const ComboSentenceChallenge: React.FC<ComboSentenceChallengeProps> = ({
     setEvaluation(null);
     setErrorMsg(null);
     setHasSaved(false);
+    comboAttemptPrefixRef.current = `combo-sent-${Date.now()}`;
     fetchComboScenario(newSelected);
   };
 
@@ -173,25 +170,16 @@ export const ComboSentenceChallenge: React.FC<ComboSentenceChallengeProps> = ({
     setHasSaved(false);
 
     try {
-      const res = await fetch('/api/evaluate-combo-sentence', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          expressions: selectedCards.map((c) => c.expression),
-          scenarioDescription:
-            comboScenario?.chineseComboExample ||
-            comboScenario?.scenarioDescription ||
-            '日常生活对话与经历分享，自由运用所选表达',
-          userParagraph: userParagraph.trim(),
-        }),
+      const result = await postJson<ComboEvaluationResult>('/api/evaluate-combo-sentence', {
+        expressions: selectedCards.map((c) => c.expression),
+        scenarioDescription:
+          comboScenario?.chineseComboExample ||
+          comboScenario?.scenarioDescription ||
+          '日常生活对话与经历分享，自由运用所选表达',
+        userParagraph: userParagraph.trim(),
       });
-
-      if (!res.ok) {
-        throw new Error('AI 批改暂时繁忙，请点击重试');
-      }
-
-      const result: ComboEvaluationResult = await res.json();
       setEvaluation(result);
+      persistComboResult(result, userParagraph.trim());
     } catch (err: any) {
       console.error(err);
       setErrorMsg(err.message || '批改失败，请稍后重试');
@@ -200,31 +188,30 @@ export const ComboSentenceChallenge: React.FC<ComboSentenceChallengeProps> = ({
     }
   };
 
-  // Save the result to each card's userSentences
-  const handleSaveToCards = () => {
-    if (!evaluation || hasSaved) return;
-
+  // Automatically persist evaluated combo sentence to each involved card's history
+  const persistComboResult = (result: ComboEvaluationResult, paragraph: string) => {
     const today = formatDate();
+    const prefix = comboAttemptPrefixRef.current;
     selectedCards.forEach((card) => {
       const record: UserSentenceRecord = {
-        id: `combo-sent-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        sentence: userParagraph.trim(),
-        promptScenario: '自主多词串联实战',
-        score: evaluation.overallScore,
-        status: evaluation.status,
+        id: `${prefix}-${card.id}`,
+        sentence: paragraph,
+        promptScenario: `多词串联实战（${selectedCards.map((c) => c.expression).join(' + ')}）`,
+        score: result.overallScore,
+        status: result.status,
         isGrammaticallyCorrect: true,
-        isCollocationNatural: evaluation.isAllUsed,
-        feedback: evaluation.cohesionAndFlow,
-        nativeAlternative: evaluation.nativeAlternative,
-        alternativeAnalysis: evaluation.alternativeAnalysis,
-        praisePoints: evaluation.praisePoints,
+        isCollocationNatural: result.isAllUsed,
+        feedback: result.cohesionAndFlow,
+        nativeAlternative: result.nativeAlternative,
+        alternativeAnalysis: result.alternativeAnalysis,
+        praisePoints: result.praisePoints,
         createdAt: today,
       };
       onSaveSentence(card.id, record);
     });
 
     setHasSaved(true);
-    showToast(`🎉 已成功将这段串联造句同步存入 ${selectedCards.length} 个表达的历史造句集中！`);
+    showToast(`✓ 已自动将串联造句同步至 ${selectedCards.length} 个表达的历史造句！`);
   };
 
   const handleCopyRewrite = () => {
@@ -610,29 +597,13 @@ export const ComboSentenceChallenge: React.FC<ComboSentenceChallengeProps> = ({
               </div>
             </div>
 
-            {/* Save Button */}
-            <button
-              type="button"
-              onClick={handleSaveToCards}
-              disabled={hasSaved}
-              className={`px-4 py-2.5 rounded-2xl text-xs font-bold flex items-center justify-center space-x-1.5 transition-all cursor-pointer shrink-0 ${
-                hasSaved
-                  ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 cursor-default'
-                  : 'bg-amber-600 hover:bg-amber-700 text-white shadow-sm'
-              }`}
-            >
-              {hasSaved ? (
-                <>
-                  <BookmarkCheck className="w-4 h-4" />
-                  <span>已保存至各卡片造句集</span>
-                </>
-              ) : (
-                <>
-                  <BookmarkCheck className="w-4 h-4" />
-                  <span>保存至全部涉及卡片</span>
-                </>
-              )}
-            </button>
+            {/* Auto-saved status indicator */}
+            {hasSaved && (
+              <div className="px-3.5 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center space-x-1.5 shrink-0">
+                <BookmarkCheck className="w-4 h-4" />
+                <span>已自动存入 {selectedCards.length} 个表达的历史造句</span>
+              </div>
+            )}
           </div>
 
           {/* Praise Points Pills */}

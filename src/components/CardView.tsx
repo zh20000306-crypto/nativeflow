@@ -3,30 +3,30 @@ import {
   Volume2,
   Star,
   Sparkles,
-  PenTool,
-  Bookmark,
-  Share2,
+  History,
   Clock,
   Layers,
   Lightbulb,
   CheckCircle2,
+  AlertCircle,
   Quote,
   ChevronLeft,
   ChevronRight,
-  TrendingUp,
   Copy,
   Check,
   BookOpen,
+  Calendar,
 } from 'lucide-react';
-import { ExpressionCard, UserSentenceRecord } from '../types/card';
+import { ExpressionCard } from '../types/card';
 import { speakEnglish } from '../utils/audio';
 import { InteractiveExampleSentence } from './InteractiveExampleSentence';
 import { SentenceAnalysisModal } from './SentenceAnalysisModal';
 
 interface CardViewProps {
   card: ExpressionCard;
+  initialTab?: 'details' | 'sentences';
   onToggleStar: (id: string) => void;
-  onOpenSentenceModal: (card: ExpressionCard) => void;
+  onNavigateToReview?: () => void;
   onNext?: () => void;
   onPrev?: () => void;
   currentIndex?: number;
@@ -36,15 +36,15 @@ interface CardViewProps {
 
 export const CardView: React.FC<CardViewProps> = ({
   card,
+  initialTab = 'details',
   onToggleStar,
-  onOpenSentenceModal,
+  onNavigateToReview,
   onNext,
   onPrev,
   currentIndex,
   totalCards,
-  compact = false,
 }) => {
-  const [activeTab, setActiveTab] = useState<'details' | 'sentences'>('details');
+  const [activeTab, setActiveTab] = useState<'details' | 'sentences'>(initialTab);
   const [sentenceIdx, setSentenceIdx] = useState(0);
   const [copiedExampleIdx, setCopiedExampleIdx] = useState<number | null>(null);
   const [analysisTarget, setAnalysisTarget] = useState<{
@@ -52,6 +52,11 @@ export const CardView: React.FC<CardViewProps> = ({
     translation?: string;
     expression?: string;
   } | null>(null);
+
+  React.useEffect(() => {
+    setActiveTab(initialTab);
+    setSentenceIdx(0);
+  }, [card.id, initialTab]);
 
   const handleOpenAnalysis = (sentence: string, translation?: string, expr?: string) => {
     setAnalysisTarget({
@@ -143,15 +148,6 @@ export const CardView: React.FC<CardViewProps> = ({
               )}
             </div>
           </div>
-
-          {/* Quick Sentence CTA */}
-          <button
-            onClick={() => onOpenSentenceModal(card)}
-            className="sm:self-center px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-medium text-xs sm:text-sm flex items-center justify-center space-x-1.5 shadow-sm transition-all cursor-pointer shrink-0 hover:scale-101"
-          >
-            <PenTool className="w-3.5 h-3.5" />
-            <span>造句实战 (AI批改)</span>
-          </button>
         </div>
 
         {/* Bilingual Definition Box */}
@@ -287,11 +283,11 @@ export const CardView: React.FC<CardViewProps> = ({
                   <span>核心典型应用场景与例句 (Core Scenarios)</span>
                 </div>
                 <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[#F6EBDA] dark:bg-amber-950/40 text-[#8A4B0F] dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60 font-mono">
-                  精选 {Math.min(card.examples.length, 3)} 个高频典型语境
+                  精选 {Math.min(card.examples.length, 2)} 个高频典型语境
                 </span>
               </div>
               <div className="space-y-3">
-                {card.examples.slice(0, 3).map((rawEg: any, i: number) => {
+                {card.examples.slice(0, 2).map((rawEg: any, i: number) => {
                   const enText = typeof rawEg === 'string'
                     ? rawEg
                     : (rawEg.en || rawEg.sentence || rawEg.english || rawEg.example || '');
@@ -347,32 +343,34 @@ export const CardView: React.FC<CardViewProps> = ({
         <div className="p-6 sm:p-8 space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-bold text-stone-900 dark:text-stone-100">
-              你在该卡片下的实战造句记录
+              你在复习中产出的历史造句记录
             </h3>
-            <button
-              onClick={() => onOpenSentenceModal(card)}
-              className="text-xs text-amber-800 dark:text-amber-400 font-semibold hover:underline flex items-center space-x-1 cursor-pointer"
-            >
-              <PenTool className="w-3.5 h-3.5" />
-              <span>新建造句</span>
-            </button>
+            <span className="text-xs text-stone-400 tabular-nums">
+              共 {card.userSentences?.length || 0} 条记录
+            </span>
           </div>
 
           {!card.userSentences || card.userSentences.length === 0 ? (
-            <div className="py-12 text-center border-2 border-dashed border-[#EAE2D6] dark:border-stone-800 rounded-2xl p-6">
-              <PenTool className="w-8 h-8 text-stone-300 dark:text-stone-600 mx-auto mb-2" />
-              <p className="text-sm text-stone-500 dark:text-stone-400 font-medium">
-                还没有为此表达造过句
-              </p>
-              <p className="text-xs text-stone-400 mt-1">
-                “语境输入 + 自主造句”是掌握地道表达最有效的路径
-              </p>
-              <button
-                onClick={() => onOpenSentenceModal(card)}
-                className="mt-4 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold shadow-md shadow-amber-500/20"
-              >
-                立即开始第一次造句
-              </button>
+            <div className="py-12 text-center border-2 border-dashed border-[#EAE2D6] dark:border-stone-800 rounded-2xl p-6 space-y-3">
+              <History className="w-8 h-8 text-stone-300 dark:text-stone-600 mx-auto" />
+              <div className="space-y-1">
+                <p className="text-sm text-stone-600 dark:text-stone-300 font-semibold">
+                  还没有该表达的复习造句记录
+                </p>
+                <p className="text-xs text-stone-400 max-w-md mx-auto leading-relaxed">
+                  在「智能复习」中使用该表达造句并提交 AI 检验后，你的原句与母语润色会自动同步到这里。
+                </p>
+              </div>
+              {onNavigateToReview && (
+                <button
+                  type="button"
+                  onClick={onNavigateToReview}
+                  className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-sm transition-all cursor-pointer"
+                >
+                  <Calendar className="w-3.5 h-3.5" />
+                  <span>前往智能复习练习</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-4">
@@ -428,11 +426,23 @@ export const CardView: React.FC<CardViewProps> = ({
                     )}
 
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center space-x-2">
-                      <span className="text-xs font-extrabold px-2 py-0.5 rounded-full bg-amber-500 text-white font-mono">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-extrabold px-2 py-0.5 rounded-full bg-amber-600 text-white font-mono tabular-nums">
                         {sent.score}分
                       </span>
-                      <span className="text-xs text-stone-400">
+                      {sent.isSentenceComplete === false && (
+                        <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/60">
+                          <AlertCircle className="w-3 h-3" />
+                          <span>语义未完整</span>
+                        </span>
+                      )}
+                      {sent.isSentenceComplete === true && (
+                        <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60">
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>语义完整</span>
+                        </span>
+                      )}
+                      <span className="text-xs text-stone-400 tabular-nums">
                         {sent.createdAt}
                       </span>
                     </div>
@@ -460,6 +470,19 @@ export const CardView: React.FC<CardViewProps> = ({
                   <p className="text-sm font-serif font-medium text-stone-900 dark:text-stone-100">
                     "{sent.sentence}"
                   </p>
+
+                  {sent.missingParts && sent.missingParts.length > 0 && (
+                    <div className="p-2.5 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/80 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-200 space-y-1">
+                      <div className="font-semibold text-rose-800 dark:text-rose-300">
+                        对照情境遗漏提醒：
+                      </div>
+                      <ul className="list-disc list-inside space-y-0.5">
+                        {sent.missingParts.map((part, pIdx) => (
+                          <li key={pIdx}>{part}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
 
                   <div className="text-xs text-stone-600 dark:text-stone-300 bg-white dark:bg-stone-900/60 p-3 rounded-xl border border-stone-200/50 dark:border-stone-800">
                     <div className="font-semibold text-stone-700 dark:text-stone-300 mb-1">

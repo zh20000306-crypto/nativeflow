@@ -7,7 +7,6 @@ import { ReviewSession } from './components/ReviewSession';
 import { CardsLibrary } from './components/CardsLibrary';
 import { AddExpressionView } from './components/AddExpressionView';
 import { ArchitectureGuideView } from './components/ArchitectureGuideView';
-import { SentencePracticeModal } from './components/SentencePracticeModal';
 import { CardDetailModal } from './components/CardDetailModal';
 import { AuthModal } from './components/AuthModal';
 import { formatDate } from './utils/srs';
@@ -42,8 +41,14 @@ export default function App() {
   });
 
   const [currentTab, setCurrentTab] = useState<'review' | 'library' | 'add' | 'guide'>('review');
-  const [activeSentenceCard, setActiveSentenceCard] = useState<ExpressionCard | null>(null);
-  const [activeDetailCard, setActiveDetailCard] = useState<ExpressionCard | null>(null);
+  const [activeDetailState, setActiveDetailState] = useState<{
+    cardId: string;
+    initialTab: 'details' | 'sentences';
+  } | null>(null);
+
+  const activeDetailCard = activeDetailState
+    ? cards.find((c) => c.id === activeDetailState.cardId) || null
+    : null;
 
   // Auth modal state
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
@@ -87,54 +92,46 @@ export default function App() {
     setCards((prev) =>
       prev.map((c) => (c.id === updatedCard.id ? updatedCard : c))
     );
-    if (activeDetailCard && activeDetailCard.id === updatedCard.id) {
-      setActiveDetailCard(updatedCard);
-    }
   };
 
   const handleToggleStar = (cardId: string) => {
     setCards((prev) =>
       prev.map((c) => (c.id === cardId ? { ...c, starred: !c.starred } : c))
     );
-    if (activeDetailCard && activeDetailCard.id === cardId) {
-      setActiveDetailCard((prev) =>
-        prev ? { ...prev, starred: !prev.starred } : null
-      );
-    }
   };
 
   const handleDeleteCard = (cardId: string) => {
     setCards((prev) => prev.filter((c) => c.id !== cardId));
-    if (activeDetailCard && activeDetailCard.id === cardId) {
-      setActiveDetailCard(null);
+    if (activeDetailState && activeDetailState.cardId === cardId) {
+      setActiveDetailState(null);
     }
   };
 
   const handleSaveSentence = (cardId: string, record: UserSentenceRecord) => {
+    const targetCard = cards.find((c) => c.id === cardId);
+    const isExisting = Boolean(
+      targetCard?.userSentences?.some((item) => item.id === record.id)
+    );
+
     setCards((prev) =>
       prev.map((c) => {
-        if (c.id === cardId) {
-          return {
-            ...c,
-            userSentences: [record, ...(c.userSentences || [])],
-          };
+        if (c.id !== cardId) return c;
+        const existingList = c.userSentences || [];
+        const existingIdx = existingList.findIndex((item) => item.id === record.id);
+        if (existingIdx >= 0) {
+          const nextList = [...existingList];
+          nextList[existingIdx] = record;
+          return { ...c, userSentences: nextList };
         }
-        return c;
+        return {
+          ...c,
+          userSentences: [record, ...existingList],
+        };
       })
     );
 
-    // Keep streak updated
-    setStreak((s) => s + 1);
-
-    if (activeDetailCard && activeDetailCard.id === cardId) {
-      setActiveDetailCard((prev) =>
-        prev
-          ? {
-              ...prev,
-              userSentences: [record, ...(prev.userSentences || [])],
-            }
-          : null
-      );
+    if (!isExisting) {
+      setStreak((s) => s + 1);
     }
   };
 
@@ -165,7 +162,6 @@ export default function App() {
           <ReviewSession
             cards={cards}
             onUpdateCard={handleUpdateCard}
-            onOpenSentenceModal={(c) => setActiveSentenceCard(c)}
             onSaveSentence={handleSaveSentence}
             onToggleStar={handleToggleStar}
             onNavigateToAdd={() => setCurrentTab('add')}
@@ -176,8 +172,12 @@ export default function App() {
         {currentTab === 'library' && (
           <CardsLibrary
             cards={cards}
-            onSelectCard={(c) => setActiveDetailCard(c)}
-            onOpenSentenceModal={(c) => setActiveSentenceCard(c)}
+            onSelectCard={(c) =>
+              setActiveDetailState({ cardId: c.id, initialTab: 'details' })
+            }
+            onOpenCardHistory={(c) =>
+              setActiveDetailState({ cardId: c.id, initialTab: 'sentences' })
+            }
             onToggleStar={handleToggleStar}
             onDeleteCard={handleDeleteCard}
             onImportCards={handleImportCards}
@@ -188,7 +188,6 @@ export default function App() {
         {currentTab === 'add' && (
           <AddExpressionView
             onAddCard={handleAddCard}
-            onOpenSentenceModal={(c) => setActiveSentenceCard(c)}
             onToggleStar={handleToggleStar}
           />
         )}
@@ -208,25 +207,16 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Interactive Sentence Practice Modal */}
-      {activeSentenceCard && (
-        <SentencePracticeModal
-          card={activeSentenceCard}
-          isOpen={true}
-          onClose={() => setActiveSentenceCard(null)}
-          onSaveSentence={handleSaveSentence}
-        />
-      )}
-
       {/* Card Detail Modal */}
-      {activeDetailCard && (
+      {activeDetailCard && activeDetailState && (
         <CardDetailModal
           card={activeDetailCard}
-          onClose={() => setActiveDetailCard(null)}
+          initialTab={activeDetailState.initialTab}
+          onClose={() => setActiveDetailState(null)}
           onToggleStar={handleToggleStar}
-          onOpenSentenceModal={(c) => {
-            setActiveDetailCard(null);
-            setActiveSentenceCard(c);
+          onNavigateToReview={() => {
+            setActiveDetailState(null);
+            setCurrentTab('review');
           }}
         />
       )}

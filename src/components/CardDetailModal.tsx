@@ -5,16 +5,18 @@ import { CardView } from './CardView';
 
 interface CardDetailModalProps {
   card: ExpressionCard | null;
+  initialTab?: 'details' | 'sentences';
   onClose: () => void;
   onToggleStar: (id: string) => void;
-  onOpenSentenceModal: (card: ExpressionCard) => void;
+  onNavigateToReview?: () => void;
 }
 
 export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   card,
+  initialTab = 'details',
   onClose,
   onToggleStar,
-  onOpenSentenceModal,
+  onNavigateToReview,
 }) => {
   if (!card) return null;
 
@@ -31,8 +33,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
         <CardView
           card={card}
+          initialTab={initialTab}
           onToggleStar={onToggleStar}
-          onOpenSentenceModal={onOpenSentenceModal}
+          onNavigateToReview={onNavigateToReview}
         />
       </div>
     </div>

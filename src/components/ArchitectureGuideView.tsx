@@ -128,7 +128,7 @@ export const ArchitectureGuideView: React.FC = () => {
               1. 词条解析提示词 (Analyze Expression)
             </div>
             <p className="text-xs text-stone-600 dark:text-stone-400 leading-relaxed">
-              扮演“不背单词资深教研主编”，输出：国际音标(US/UK IPA)、精炼中文释义、语体色彩分类(职场/美剧/书面)、老外使用心理与语境情感(Nuance)、2-4组高频搭配、3个不同场景的生动原声感例句、趣味助记联想，以及一条针对该词的<strong>情景造句引导题</strong>。
+              扮演“不背单词资深教研主编”，输出：国际音标(US/UK IPA)、精炼中文释义、语体色彩分类(职场/美剧/书面)、老外使用心理与语境情感(Nuance)、2-4组高频搭配、2个最高频场景的生动原声感例句、趣味助记联想，以及一条针对该词的<strong>情景造句引导题</strong>。
             </p>
           </div>
 
