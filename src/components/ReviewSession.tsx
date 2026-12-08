@@ -3,7 +3,6 @@ import {
   Sparkles,
   Volume2,
   Mic,
-  MicOff,
   Send,
   RotateCcw,
   Eye,
@@ -22,11 +21,16 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { ExpressionCard, ReviewGrade, SentenceEvaluationResult, UserSentenceRecord } from '../types/card';
-import { getDueCards, updateCardWithReview, calculateNextReview } from '../utils/srs';
+import { QuotaStatus } from '../types/user';
+import { formatDate, getDueCards, updateCardWithReview, calculateNextReview } from '../utils/srs';
 import { speakEnglish, stopSpeaking } from '../utils/audio';
 import { postJson } from '../utils/api';
+import { createTelemetrySessionId, trackLearningEvent } from '../utils/telemetry';
 import { CardView } from './CardView';
-import { ComboSentenceChallenge } from './ComboSentenceChallenge';
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 interface ReviewSessionProps {
   cards: ExpressionCard[];
@@ -35,6 +39,10 @@ interface ReviewSessionProps {
   onToggleStar: (id: string) => void;
   onNavigateToAdd: () => void;
   streak: number;
+  quota?: QuotaStatus | null;
+  onOpenAuth?: (mode?: 'login' | 'register') => void;
+  priorityCardId?: string | null;
+  onPriorityCardConsumed?: () => void;
 }
 
 export const ReviewSession: React.FC<ReviewSessionProps> = ({
@@ -44,9 +52,13 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   onToggleStar,
   onNavigateToAdd,
   streak,
+  quota = null,
+  onOpenAuth,
+  priorityCardId = null,
+  onPriorityCardConsumed,
 }) => {
-  // 3 Review Modes on Review Home Page: 'daily_lite' (今日轻练) | 'flashcards' (翻卡速记) | 'combo' (多词串联)
-  const [activeMode, setActiveMode] = useState<'daily_lite' | 'flashcards' | 'combo'>('daily_lite');
+  // 2 Review Modes on Review Home Page: 'daily_lite' (今日轻练) | 'flashcards' (翻卡速记)
+  const [activeMode, setActiveMode] = useState<'daily_lite' | 'flashcards'>('daily_lite');
 
   // ==========================================
   // 1. 今日轻练 (Daily Lite 3-Card Micro-Dose) State
@@ -62,6 +74,13 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   const [completedInBatch, setCompletedInBatch] = useState(0);
   const [totalCompletedToday, setTotalCompletedToday] = useState(0);
   const [isBatchFinished, setIsBatchFinished] = useState(false);
+  const liteRequeuedIdsRef = useRef<Set<string>>(new Set());
+  const [requeuedNoticeIds, setRequeuedNoticeIds] = useState<string[]>([]);
+
+  const reviewedTodayFromCards = useMemo(() => {
+    const today = formatDate();
+    return cards.filter((c) => c.lastReviewedAt === today).length;
+  }, [cards]);
 
   const liteCardId = liteQueueIds[liteIndex];
   const liteCard = cards.find((c) => c.id === liteCardId);
@@ -99,14 +118,67 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   const attemptRecordIdRef = useRef<string | null>(null);
   const recognitionRef = useRef<any>(null);
 
-  // Sync liteQueueIds if cards list updates (e.g., new cards added)
+  // Silent closed-beta telemetry refs (deduplicated per review session)
+  const liteSessionIdRef = useRef<string>(createTelemetrySessionId('lite'));
+  const liteSessionStartedRef = useRef<boolean>(false);
+  const liteExposedCardsRef = useRef<Set<string>>(new Set());
+
+  const flashSessionIdRef = useRef<string>(createTelemetrySessionId('flash'));
+  const flashSessionStartedRef = useRef<boolean>(false);
+  const flashExposedCardsRef = useRef<Set<string>>(new Set());
+
+  // Jump directly to a specific card when requested (e.g. after adding a card or from CardDetailModal)
   useEffect(() => {
-    if (liteQueueIds.length === 0 && cards.length > 0) {
-      const due = getDueCards(cards);
-      const pool = due.length > 0 ? due : cards;
-      setLiteQueueIds(pool.slice(0, SESSION_BATCH_SIZE).map((c) => c.id));
+    if (!priorityCardId) return;
+    const exists = cards.some((c) => c.id === priorityCardId);
+    if (!exists) {
+      onPriorityCardConsumed?.();
+      return;
     }
-  }, [cards.length]);
+
+    const dueOthers = getDueCards(cards).filter((c) => c.id !== priorityCardId);
+    const fallbackOthers = cards.filter((c) => c.id !== priorityCardId);
+    const extraPool = dueOthers.length > 0 ? dueOthers : fallbackOthers;
+    const nextQueue = [
+      priorityCardId,
+      ...extraPool.slice(0, SESSION_BATCH_SIZE - 1).map((c) => c.id),
+    ];
+
+    liteSessionIdRef.current = createTelemetrySessionId('lite');
+    liteSessionStartedRef.current = false;
+    liteExposedCardsRef.current.clear();
+    liteRequeuedIdsRef.current.clear();
+    setRequeuedNoticeIds([]);
+    setActiveMode('daily_lite');
+    setLiteQueueIds(nextQueue);
+    setLiteIndex(0);
+    setCompletedInBatch(0);
+    setIsBatchFinished(false);
+    onPriorityCardConsumed?.();
+  }, [priorityCardId, cards, onPriorityCardConsumed]);
+
+  // Keep lite & flash queues synced when cards hydrate from cloud or get deleted
+  useEffect(() => {
+    const validIds = new Set(cards.map((c) => c.id));
+    setLiteQueueIds((prev) => {
+      const pruned = prev.filter((id) => validIds.has(id));
+      if (pruned.length === 0 && cards.length > 0) {
+        const due = getDueCards(cards);
+        const pool = due.length > 0 ? due : cards;
+        return pool.slice(0, SESSION_BATCH_SIZE).map((c) => c.id);
+      }
+      return pruned.length === prev.length ? prev : pruned;
+    });
+
+    setFlashQueueIds((prev) => {
+      const pruned = prev.filter((id) => validIds.has(id));
+      if (pruned.length === 0 && cards.length > 0) {
+        const due = getDueCards(cards);
+        return (due.length > 0 ? due : cards).map((c) => c.id);
+      }
+      return pruned.length === prev.length ? prev : pruned;
+    });
+  }, [cards]);
 
   useEffect(() => {
     setUserInput('');
@@ -121,6 +193,37 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     setExampleIdx(0);
     setShowClue(true);
   }, [liteCard?.id]);
+
+  // Track Daily Lite session start & card/sentence prompt exposure
+  useEffect(() => {
+    if (activeMode !== 'daily_lite' || isBatchFinished || !liteCard) return;
+
+    if (!liteSessionStartedRef.current) {
+      liteSessionStartedRef.current = true;
+      trackLearningEvent({
+        eventType: 'review_session_started',
+        mode: 'lite',
+        sessionId: liteSessionIdRef.current,
+        meta: { queueSize: liteQueueIds.length },
+      });
+    }
+
+    if (!liteExposedCardsRef.current.has(liteCard.id)) {
+      liteExposedCardsRef.current.add(liteCard.id);
+      trackLearningEvent({
+        eventType: 'review_card_shown',
+        mode: 'lite',
+        sessionId: liteSessionIdRef.current,
+        cardId: liteCard.id,
+      });
+      trackLearningEvent({
+        eventType: 'sentence_prompt_shown',
+        mode: 'lite',
+        sessionId: liteSessionIdRef.current,
+        cardId: liteCard.id,
+      });
+    }
+  }, [activeMode, isBatchFinished, liteCard?.id, liteQueueIds.length]);
 
   // Initialize Speech Recognition
   useEffect(() => {
@@ -206,6 +309,14 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     setIsEvaluating(true);
     setEvalError(null);
 
+    trackLearningEvent({
+      eventType: 'sentence_submitted',
+      mode: 'lite',
+      sessionId: liteSessionIdRef.current,
+      cardId: liteCard.id,
+      meta: { inputLength: userInput.trim().length },
+    });
+
     try {
       const data = await postJson<SentenceEvaluationResult>('/api/evaluate-sentence', {
         expression: liteCard.expression,
@@ -233,7 +344,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
         nativeAlternative: data.nativeAlternative,
         alternativeAnalysis: data.alternativeAnalysis,
         praisePoints: data.praisePoints,
-        createdAt: new Date().toISOString().split('T')[0],
+        createdAt: formatDate(),
       };
 
       if (onSaveSentence) {
@@ -255,11 +366,34 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     const updated = updateCardWithReview(liteCard, grade);
     onUpdateCard(updated);
 
+    trackLearningEvent({
+      eventType: 'review_card_completed',
+      mode: 'lite',
+      sessionId: liteSessionIdRef.current,
+      cardId: liteCard.id,
+      meta: { grade, evaluated: Boolean(evaluation) },
+    });
+
+    // If hesitant on first pass in this batch, re-queue once at the end for real consolidation
+    let nextQueueLen = liteQueueIds.length;
+    if (grade === 'again' && !liteRequeuedIdsRef.current.has(liteCard.id)) {
+      liteRequeuedIdsRef.current.add(liteCard.id);
+      setRequeuedNoticeIds((prev) => (prev.includes(liteCard.id) ? prev : [...prev, liteCard.id]));
+      setLiteQueueIds((prev) => [...prev, liteCard.id]);
+      nextQueueLen += 1;
+    }
+
     setCompletedInBatch((prev) => prev + 1);
     setTotalCompletedToday((prev) => prev + 1);
 
     const nextIdx = liteIndex + 1;
-    if (nextIdx >= liteQueueIds.length) {
+    if (nextIdx >= nextQueueLen) {
+      trackLearningEvent({
+        eventType: 'review_batch_completed',
+        mode: 'lite',
+        sessionId: liteSessionIdRef.current,
+        meta: { completedCount: completedInBatch + 1 },
+      });
       setIsBatchFinished(true);
     } else {
       setLiteIndex(nextIdx);
@@ -273,6 +407,11 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     const pool = remainingDue.length > 0 ? remainingDue : cards;
 
     const shuffled = [...pool].sort(() => 0.5 - Math.random());
+    liteSessionIdRef.current = createTelemetrySessionId('lite');
+    liteSessionStartedRef.current = false;
+    liteExposedCardsRef.current.clear();
+    liteRequeuedIdsRef.current.clear();
+    setRequeuedNoticeIds([]);
     setLiteQueueIds(shuffled.slice(0, SESSION_BATCH_SIZE).map((c) => c.id));
     setLiteIndex(0);
     setCompletedInBatch(0);
@@ -295,26 +434,72 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   const currentFlashCard = cards.find((c) => c.id === currentFlashCardId);
   const isFlashFinished = !currentFlashCardId || flashIndex >= flashQueueIds.length || !currentFlashCard;
 
+  // Track Flashcards session start & card exposure
+  useEffect(() => {
+    if (activeMode !== 'flashcards' || isFlashFinished || !currentFlashCard) return;
+
+    if (!flashSessionStartedRef.current) {
+      flashSessionStartedRef.current = true;
+      trackLearningEvent({
+        eventType: 'review_session_started',
+        mode: 'flashcard',
+        sessionId: flashSessionIdRef.current,
+        meta: { queueSize: flashQueueIds.length },
+      });
+    }
+
+    if (!flashExposedCardsRef.current.has(currentFlashCard.id)) {
+      flashExposedCardsRef.current.add(currentFlashCard.id);
+      trackLearningEvent({
+        eventType: 'review_card_shown',
+        mode: 'flashcard',
+        sessionId: flashSessionIdRef.current,
+        cardId: currentFlashCard.id,
+      });
+    }
+  }, [activeMode, isFlashFinished, currentFlashCard?.id, flashQueueIds.length]);
+
   const handleFlashGrade = (grade: ReviewGrade) => {
     if (!currentFlashCard) return;
 
     const updated = updateCardWithReview(currentFlashCard, grade);
     onUpdateCard(updated);
 
+    trackLearningEvent({
+      eventType: 'review_card_completed',
+      mode: 'flashcard',
+      sessionId: flashSessionIdRef.current,
+      cardId: currentFlashCard.id,
+      meta: { grade },
+    });
+
     setIsRevealed(false);
     setShowEnglishClue(false);
     setFlashCompletedCount((prev) => prev + 1);
 
+    const nextQueueLen = grade === 'again' ? flashQueueIds.length + 1 : flashQueueIds.length;
     if (grade === 'again') {
       setFlashQueueIds((prev) => [...prev, currentFlashCard.id]);
     }
 
-    setFlashIndex((prev) => prev + 1);
+    const nextIdx = flashIndex + 1;
+    if (nextIdx >= nextQueueLen) {
+      trackLearningEvent({
+        eventType: 'review_batch_completed',
+        mode: 'flashcard',
+        sessionId: flashSessionIdRef.current,
+        meta: { completedCount: flashCompletedCount + 1 },
+      });
+    }
+    setFlashIndex(nextIdx);
   };
 
   const handleFlashRestart = (mode: 'due_only' | 'all') => {
     const newQueue = mode === 'due_only' ? getDueCards(cards) : cards;
     const pool = newQueue.length > 0 ? newQueue : cards;
+    flashSessionIdRef.current = createTelemetrySessionId('flash');
+    flashSessionStartedRef.current = false;
+    flashExposedCardsRef.current.clear();
     setFlashQueueIds(pool.map((c) => c.id));
     setFlashIndex(0);
     setIsRevealed(false);
@@ -361,10 +546,10 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   }, [activeMode, isRevealed, isFlashFinished, currentFlashCard, flashQueueIds, flashIndex]);
 
   // ==========================================
-  // Top Lightweight 3-Mode Switcher
+  // Top Lightweight 2-Mode Switcher
   // ==========================================
   const renderModeSwitcher = () => (
-    <div className="flex p-1 rounded-2xl bg-[#F3ECE1] dark:bg-stone-800/80 border border-[#EAE2D6] dark:border-stone-700/80 max-w-lg mx-auto shadow-2xs">
+    <div className="flex p-1 rounded-2xl bg-[#F3ECE1] dark:bg-stone-800/80 border border-[#EAE2D6] dark:border-stone-700/80 max-w-sm mx-auto shadow-2xs">
       <button
         type="button"
         onClick={() => {
@@ -396,42 +581,8 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
         <BookOpen className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
         <span>翻卡速记</span>
       </button>
-
-      <button
-        type="button"
-        onClick={() => {
-          stopSpeaking();
-          setActiveMode('combo');
-        }}
-        className={`flex-1 py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center space-x-1.5 transition-all cursor-pointer whitespace-nowrap ${
-          activeMode === 'combo'
-            ? 'bg-[#FFFEFA] dark:bg-stone-900 text-amber-900 dark:text-amber-300 shadow-xs'
-            : 'text-stone-600 hover:text-stone-900 dark:text-stone-300 dark:hover:text-white'
-        }`}
-      >
-        <Sparkles className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-        <span>多词串联</span>
-      </button>
     </div>
   );
-
-  // ==========================================
-  // VIEW C: 多词串联 (Combo Mode)
-  // ==========================================
-  if (activeMode === 'combo') {
-    return (
-      <div className="space-y-6">
-        {renderModeSwitcher()}
-        <ComboSentenceChallenge
-          cards={cards}
-          onSaveSentence={(cardId, record) => {
-            if (onSaveSentence) onSaveSentence(cardId, record);
-          }}
-          onBackToFlashcards={() => setActiveMode('daily_lite')}
-        />
-      </div>
-    );
-  }
 
   // ==========================================
   // VIEW B: 翻卡速记 (Classic Flip Flashcard Mode)
@@ -454,7 +605,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
               <p className="text-sm text-stone-600 dark:text-stone-400 max-w-md mx-auto leading-relaxed">
                 {flashCompletedCount > 0
                   ? `本轮成功复习了 ${flashCompletedCount} 个地道生活表达，艾宾浩斯复习曲线已同步更新。`
-                  : '当前暂无到期翻卡任务，你可以自由重新通刷全库，或切换至「今日轻练」与「多词串联」。'}
+                  : '当前暂无到期翻卡任务，你可以自由重新通刷全库，或切换至「今日轻练」进行情境造句。'}
               </p>
             </div>
 
@@ -491,11 +642,11 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
 
               <button
                 type="button"
-                onClick={() => setActiveMode('combo')}
+                onClick={() => setActiveMode('daily_lite')}
                 className="w-full sm:w-auto px-5 py-3 rounded-xl bg-[#F3ECE1] hover:bg-[#EAE2D6] dark:bg-stone-800 dark:hover:bg-stone-700 text-stone-800 dark:text-stone-200 font-medium text-sm transition-colors flex items-center justify-center space-x-1.5 cursor-pointer"
               >
-                <Sparkles className="w-4 h-4 text-amber-600" />
-                <span>试试多词串联</span>
+                <Coffee className="w-4 h-4 text-amber-600" />
+                <span>前往今日轻练</span>
               </button>
             </div>
           </div>
@@ -511,7 +662,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     const sampleExample = currentFlashCard.examples?.[0];
     const maskedSentence = sampleExample
       ? sampleExample.en.replace(
-          new RegExp(currentFlashCard.expression, 'gi'),
+          new RegExp(escapeRegExp(currentFlashCard.expression), 'gi'),
           '[ ______ ]'
         )
       : null;
@@ -740,10 +891,10 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
 
           <div className="grid grid-cols-3 gap-3 p-4 rounded-2xl bg-[#FFFEFA] dark:bg-stone-900 border border-[#EAE2D6] dark:border-stone-800 shadow-xs max-w-md mx-auto">
             <div>
-              <div className="text-xl font-extrabold text-amber-700 dark:text-amber-400 font-serif">
-                {totalCompletedToday}
+              <div className="text-xl font-extrabold text-amber-700 dark:text-amber-400 font-serif tabular-nums">
+                {Math.max(totalCompletedToday, reviewedTodayFromCards)}
               </div>
-              <div className="text-[11px] text-stone-400 mt-0.5">今日轻练</div>
+              <div className="text-[11px] text-stone-400 mt-0.5">今日已复习</div>
             </div>
             <div>
               <div className="text-xl font-extrabold text-amber-600 dark:text-amber-400 font-serif">
@@ -781,11 +932,11 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
 
               <button
                 type="button"
-                onClick={() => setActiveMode('combo')}
+                onClick={onNavigateToAdd}
                 className="py-2.5 px-4 rounded-2xl bg-[#F3ECE1] hover:bg-[#EAE2D6] dark:bg-stone-800 dark:hover:bg-stone-700 text-stone-800 dark:text-stone-200 font-medium text-xs transition-colors flex items-center justify-center space-x-1.5 cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
-                <span>多词串联</span>
+                <span>录入新表达</span>
               </button>
             </div>
           </div>
@@ -796,7 +947,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
 
   return (
     <div className="max-w-2xl mx-auto space-y-5">
-      {/* Top 3-Mode Switcher: 今日轻练 | 翻卡速记 | 多词串联 */}
+      {/* Top 2-Mode Switcher: 今日轻练 | 翻卡速记 */}
       {renderModeSwitcher()}
 
       {/* Top Stress-Free Progress Indicator */}
@@ -837,9 +988,17 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
 
         {/* Scene header & Switch Scenario */}
         <div className="flex items-center justify-between text-xs text-stone-500 pb-3 border-b border-[#EFE8DC] dark:border-stone-800 relative z-10">
-          <span className="px-2.5 py-1 rounded-lg bg-[#F6EBDA] dark:bg-amber-950/60 text-[#8A4B0F] dark:text-amber-300 font-medium border border-amber-200/70 dark:border-amber-800/50">
-            {currentExample?.scene || '生活语境'}
-          </span>
+          <div className="flex items-center space-x-2 min-w-0">
+            <span className="px-2.5 py-1 rounded-lg bg-[#F6EBDA] dark:bg-amber-950/60 text-[#8A4B0F] dark:text-amber-300 font-medium border border-amber-200/70 dark:border-amber-800/50 truncate">
+              {currentExample?.scene || '生活语境'}
+            </span>
+            {requeuedNoticeIds.includes(liteCard.id) &&
+              liteQueueIds.indexOf(liteCard.id) < liteIndex && (
+                <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
+                  · 稍后巩固重练
+                </span>
+              )}
+          </div>
 
           {validExamples.length > 1 && (
             <button
@@ -978,18 +1137,18 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
               >
                 {isListening ? (
                   <>
-                    <MicOff className="w-3.5 h-3.5 animate-spin" />
+                    <Mic className="w-3.5 h-3.5" />
                     <span>倾听中... 点击完成</span>
                   </>
                 ) : (
                   <>
                     <Mic className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
-                    <span>🎙️ 说出句子 (语音转文字)</span>
+                    <span>说出句子 (语音转文字)</span>
                   </>
                 )}
               </button>
 
-              <span className="text-[11px] text-stone-400 font-mono">
+              <span className="text-[11px] text-stone-400 font-mono tabular-nums">
                 {userInput.trim().split(/\s+/).filter(Boolean).length} 词
               </span>
             </div>
@@ -999,6 +1158,36 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
             <p className="text-xs text-amber-700 dark:text-amber-300 px-1">
               {speechError}
             </p>
+          )}
+
+          {quota && quota.remaining === 0 && (
+            <div className="p-3 rounded-xl bg-[#F6EBDA]/75 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center space-x-1.5">
+                <Zap className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
+                <span>
+                  {quota.mode === 'guest'
+                    ? '2 次游客 AI 评测已用完，注册内测账号可解锁每日 5 次额度，也可继续免费对照原例句。'
+                    : '今日 5 次实时 AI 额度已用完（明日刷新），您仍可免费对照母语者例句或切换翻卡速记。'}
+                </span>
+              </div>
+              {quota.mode === 'guest' && onOpenAuth ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenAuth('register')}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold text-[11px] shrink-0 cursor-pointer whitespace-nowrap"
+                >
+                  邀请码注册
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setRevealedSolution(true)}
+                  className="px-2.5 py-1 rounded-lg bg-[#FFFEFA] dark:bg-stone-800 border border-amber-300/70 dark:border-amber-700 text-amber-900 dark:text-amber-300 font-semibold text-[11px] shrink-0 cursor-pointer whitespace-nowrap"
+                >
+                  查看对照例句
+                </button>
+              )}
+            </div>
           )}
 
           {evalError && (
@@ -1014,7 +1203,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
             </div>
           )}
 
-          <div className="flex items-center justify-between pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <button
               type="button"
               onClick={() => setRevealedSolution((prev) => !prev)}
@@ -1030,28 +1219,37 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
               </span>
             </button>
 
-            <button
-              type="button"
-              onClick={handleEvaluateLite}
-              disabled={!userInput.trim() || isEvaluating}
-              className={`py-2 px-5 rounded-xl font-semibold text-xs transition-all shadow-xs flex items-center space-x-1.5 cursor-pointer ${
-                userInput.trim() && !isEvaluating
-                  ? 'bg-amber-600 hover:bg-amber-700 text-white hover:scale-101'
-                  : 'bg-[#F3ECE1] dark:bg-stone-800 text-stone-400 cursor-not-allowed'
-              }`}
-            >
-              {isEvaluating ? (
-                <>
-                  <RotateCcw className="w-3.5 h-3.5 animate-spin" />
-                  <span>AI 评测中...</span>
-                </>
-              ) : (
-                <>
-                  <Send className="w-3.5 h-3.5" />
-                  <span>提交 AI 检验语感</span>
-                </>
+            <div className="flex items-center space-x-2.5 ml-auto">
+              {quota && (
+                <span className="text-[11px] text-stone-400 font-mono tabular-nums hidden sm:inline">
+                  {quota.mode === 'guest'
+                    ? `体验剩余 ${quota.remaining}/${quota.limit}`
+                    : `AI 剩余 ${quota.remaining}/${quota.limit}`}
+                </span>
               )}
-            </button>
+              <button
+                type="button"
+                onClick={handleEvaluateLite}
+                disabled={!userInput.trim() || isEvaluating}
+                className={`py-2 px-5 rounded-xl font-semibold text-xs transition-all shadow-xs flex items-center space-x-1.5 cursor-pointer whitespace-nowrap ${
+                  userInput.trim() && !isEvaluating
+                    ? 'bg-amber-600 hover:bg-amber-700 text-white hover:scale-101'
+                    : 'bg-[#F3ECE1] dark:bg-stone-800 text-stone-400 cursor-not-allowed'
+                }`}
+              >
+                {isEvaluating ? (
+                  <>
+                    <RotateCcw className="w-3.5 h-3.5 animate-spin" />
+                    <span>AI 评测中...</span>
+                  </>
+                ) : (
+                  <>
+                    <Send className="w-3.5 h-3.5" />
+                    <span>提交 AI 检验语感</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
 

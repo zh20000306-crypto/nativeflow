@@ -1,28 +1,130 @@
-export async function postJson<T>(url: string, body: unknown): Promise<T> {
+import { QuotaStatus } from '../types/user';
+import { getOrCreateVisitorId } from './telemetry';
+
+// Strictly held in JS memory only (never stored in localStorage/sessionStorage)
+let authTokenInMemory: string | null = null;
+
+type QuotaListener = (quota: QuotaStatus) => void;
+type GuestTrialListener = (message: string, quota?: QuotaStatus) => void;
+
+const quotaListeners = new Set<QuotaListener>();
+const guestTrialListeners = new Set<GuestTrialListener>();
+
+export function setApiAuthToken(token: string | null): void {
+  authTokenInMemory = token || null;
+}
+
+export function getApiAuthToken(): string | null {
+  return authTokenInMemory;
+}
+
+export function onQuotaUpdated(listener: QuotaListener): () => void {
+  quotaListeners.add(listener);
+  return () => {
+    quotaListeners.delete(listener);
+  };
+}
+
+export function onGuestTrialExceeded(listener: GuestTrialListener): () => void {
+  guestTrialListeners.add(listener);
+  return () => {
+    guestTrialListeners.delete(listener);
+  };
+}
+
+export function emitQuotaUpdated(quota: QuotaStatus | null | undefined): void {
+  if (!quota || typeof quota.limit !== 'number') return;
+  quotaListeners.forEach((fn) => {
+    try {
+      fn(quota);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+function emitGuestTrialExceeded(message: string, quota?: QuotaStatus): void {
+  if (quota) emitQuotaUpdated(quota);
+  guestTrialListeners.forEach((fn) => {
+    try {
+      fn(message, quota);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+export async function apiRequest<T>(
+  url: string,
+  options: {
+    method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+    body?: unknown;
+    tokenOverride?: string | null;
+  } = {}
+): Promise<T> {
+  const method = options.method || 'GET';
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'X-Visitor-Id': getOrCreateVisitorId(),
+    'X-Requested-With': 'NativeFlow-Client',
+  };
+
+  const token =
+    options.tokenOverride !== undefined ? options.tokenOverride : authTokenInMemory;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  let bodyStr: string | undefined;
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    bodyStr = JSON.stringify(options.body);
+  }
+
   const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(body),
+    method,
+    headers,
+    body: bodyStr,
+    credentials: 'include',
   });
 
   const rawText = await res.text();
   const trimmed = rawText.trim();
 
   if (!trimmed || trimmed.startsWith('<')) {
-    throw new Error('AI 服务响应超时或通道繁忙，请点击重试');
+    throw new Error('服务响应超时或通道繁忙，请点击重试');
   }
 
   let parsed: any;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    throw new Error('AI 响应格式异常，请点击重试');
+    throw new Error('服务响应格式异常，请点击重试');
+  }
+
+  if (parsed?._quota) {
+    emitQuotaUpdated(parsed._quota as QuotaStatus);
+  } else if (parsed?.quota) {
+    emitQuotaUpdated(parsed.quota as QuotaStatus);
   }
 
   if (!res.ok) {
+    if (res.status === 429 && parsed?.code === 'GUEST_TRIAL_EXCEEDED') {
+      const msg =
+        String(parsed.error || '') ||
+        '您已完成 2 次游客体验，凭内测邀请码注册即可解锁每日 5 次 AI 额度并同步本地数据。';
+      emitGuestTrialExceeded(msg, parsed.quota);
+      throw new Error(msg);
+    }
+
+    if (res.status === 429 && parsed?.code === 'DAILY_QUOTA_EXCEEDED') {
+      const msg =
+        String(parsed.error || '') ||
+        '今日 5 次实时 AI 额度已用完（明日自动刷新）。';
+      if (parsed.quota) emitQuotaUpdated(parsed.quota);
+      throw new Error(msg);
+    }
+
     let rawErr = parsed?.error || 'AI 评测服务暂时繁忙，请稍后重试';
     if (typeof rawErr === 'object') {
       rawErr = rawErr?.message || JSON.stringify(rawErr);
@@ -41,4 +143,8 @@ export async function postJson<T>(url: string, body: unknown): Promise<T> {
   }
 
   return parsed as T;
+}
+
+export async function postJson<T>(url: string, body: unknown): Promise<T> {
+  return apiRequest<T>(url, { method: 'POST', body });
 }

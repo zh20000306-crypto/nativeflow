@@ -1,15 +1,15 @@
-import { UserAccount } from '../types/user';
-import { ExpressionCard } from '../types/card';
+import { ExpressionCard, UserSentenceRecord } from '../types/card';
+import { QuotaStatus, UserAccount } from '../types/user';
 import { INITIAL_CARDS } from '../data/initialCards';
+import { apiRequest, setApiAuthToken } from './api';
 
-const USERS_STORAGE_KEY = 'nativeflow_users_v2';
-const ACTIVE_USER_ID_KEY = 'nativeflow_active_uid_v2';
+const GUEST_DRAFT_KEY = 'nativeflow_guest_draft_v1';
+const LEGACY_USERS_KEY = 'nativeflow_users_v2';
+const LEGACY_ACTIVE_UID_KEY = 'nativeflow_active_uid_v2';
 const LEGACY_CARDS_KEY = 'linguacraft_cards_v1';
-const LEGACY_STREAK_KEY = 'linguacraft_streak_v1';
 
 export const AVATAR_OPTIONS = ['🦊', '🎓', '🚀', '🌟', '💡', '🦁', '🦉', '🎨', '⚡', '☕'];
 
-const LIFE_MIGRATION_KEY = 'nativeflow_daily_life_migrated_v1';
 const LEGACY_STARTER_IDS = new Set([
   'card-call-it-a-day',
   'card-hit-the-ground-running',
@@ -21,212 +21,270 @@ const LEGACY_STARTER_IDS = new Set([
   'card-hit-the-spot',
 ]);
 
-// Retrieve legacy cards if any to prevent user data loss
-function getLegacyCards(): ExpressionCard[] {
-  try {
-    const raw = localStorage.getItem(LEGACY_CARDS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        const customCards = parsed.filter((c: ExpressionCard) => !LEGACY_STARTER_IDS.has(c.id));
-        return [...INITIAL_CARDS, ...customCards];
-      }
-    }
-  } catch (e) {
-    console.warn('Failed to parse legacy cards', e);
-  }
-  return INITIAL_CARDS;
+interface GuestDraftData {
+  cards: ExpressionCard[];
+  streak: number;
+  lastActiveDate: string | null;
 }
 
-function getLegacyStreak(): number {
-  try {
-    const raw = localStorage.getItem(LEGACY_STREAK_KEY);
-    if (raw) return parseInt(raw, 10) || 3;
-  } catch {
-    // fallback
-  }
-  return 3;
+function hydrateStarterDefinitions(cards: ExpressionCard[]): ExpressionCard[] {
+  const initialMap = new Map(INITIAL_CARDS.map((c) => [c.id, c]));
+  return cards.map((card) => {
+    const initial = initialMap.get(card.id);
+    const trimmedExamples = Array.isArray(card.examples) ? card.examples.slice(0, 2) : [];
+    return {
+      ...card,
+      examples: trimmedExamples,
+      englishDefinition:
+        card.englishDefinition || initial?.englishDefinition || '',
+    };
+  });
 }
 
-// Default initial user for instant seamless experience
-const DEFAULT_USER: UserAccount = {
-  id: 'usr_default_demo',
-  email: 'learner@nativeflow.app',
-  name: '英语达人 (Demo)',
-  avatar: '🦊',
-  password: 'demo123',
-  dailyGoal: 5,
-  streak: getLegacyStreak(),
-  createdAt: new Date().toISOString(),
-  cards: getLegacyCards(),
-};
-
-export function getAllUsers(): UserAccount[] {
+function migrateLegacyStorageToGuestDraft(): GuestDraftData | null {
   try {
-    const raw = localStorage.getItem(USERS_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        const needsLifeMigration = !localStorage.getItem(LIFE_MIGRATION_KEY);
-        const initialMap = new Map(INITIAL_CARDS.map((c) => [c.id, c]));
+    let recoveredCards: ExpressionCard[] = [];
+    let recoveredStreak = 0;
+    let recoveredLastActiveDate: string | null = null;
 
-        const migratedUsers = parsed.map((user: UserAccount) => {
-          let userCards = user.cards || [];
-
-          if (needsLifeMigration) {
-            // Keep only custom user-added cards that are not old starter cards
-            const customCards = userCards.filter((c) => !LEGACY_STARTER_IDS.has(c.id));
-            userCards = [...INITIAL_CARDS, ...customCards];
-          } else {
-            userCards = userCards.map((card) => {
-              const initial = initialMap.get(card.id);
-              if (initial && initial.englishDefinition && !card.englishDefinition) {
-                return { ...card, englishDefinition: initial.englishDefinition };
-              }
-              return card;
-            });
-          }
-
-          return {
-            ...user,
-            cards: userCards,
-          };
-        });
-
-        if (needsLifeMigration) {
-          localStorage.setItem(LIFE_MIGRATION_KEY, '1');
-          saveAllUsers(migratedUsers);
+    const legacyUsersRaw = localStorage.getItem(LEGACY_USERS_KEY);
+    if (legacyUsersRaw) {
+      const parsedUsers = JSON.parse(legacyUsersRaw);
+      if (Array.isArray(parsedUsers) && parsedUsers.length > 0) {
+        const activeId = localStorage.getItem(LEGACY_ACTIVE_UID_KEY);
+        const target =
+          parsedUsers.find((u: any) => u?.id === activeId) || parsedUsers[0];
+        if (target && Array.isArray(target.cards)) {
+          recoveredCards = target.cards;
         }
+        if (typeof target?.streak === 'number' && target.streak > 0 && typeof target?.lastActiveDate === 'string') {
+          recoveredStreak = target.streak;
+          recoveredLastActiveDate = target.lastActiveDate;
+        }
+      }
+      // Security cleanup: purge legacy plaintext local accounts after recovering cards
+      localStorage.removeItem(LEGACY_USERS_KEY);
+      localStorage.removeItem(LEGACY_ACTIVE_UID_KEY);
+    }
 
-        return migratedUsers;
+    if (recoveredCards.length === 0) {
+      const legacyCardsRaw = localStorage.getItem(LEGACY_CARDS_KEY);
+      if (legacyCardsRaw) {
+        const parsed = JSON.parse(legacyCardsRaw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const customCards = parsed.filter(
+            (c: ExpressionCard) => c && !LEGACY_STARTER_IDS.has(c.id)
+          );
+          recoveredCards = [...INITIAL_CARDS, ...customCards];
+        }
       }
     }
-  } catch (e) {
-    console.warn('Failed to load users', e);
-  }
 
-  // First time initialization
-  const initialUsers = [DEFAULT_USER];
-  localStorage.setItem(LIFE_MIGRATION_KEY, '1');
-  saveAllUsers(initialUsers);
-  return initialUsers;
-}
-
-export function saveAllUsers(users: UserAccount[]): void {
-  try {
-    localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(users));
-  } catch (e) {
-    console.error('Failed to save users', e);
-  }
-}
-
-export function getActiveUserId(): string | null {
-  try {
-    return localStorage.getItem(ACTIVE_USER_ID_KEY) || DEFAULT_USER.id;
-  } catch {
-    return DEFAULT_USER.id;
-  }
-}
-
-export function setActiveUserId(userId: string | null): void {
-  try {
-    if (userId) {
-      localStorage.setItem(ACTIVE_USER_ID_KEY, userId);
-    } else {
-      localStorage.removeItem(ACTIVE_USER_ID_KEY);
+    if (recoveredCards.length > 0) {
+      const draft: GuestDraftData = {
+        cards: hydrateStarterDefinitions(recoveredCards),
+        streak: recoveredStreak,
+        lastActiveDate: recoveredLastActiveDate,
+      };
+      saveGuestDraft(draft.cards, draft.streak, draft.lastActiveDate);
+      return draft;
     }
-  } catch (e) {
-    console.error('Failed to set active user id', e);
+  } catch {
+    // ignore storage errors
   }
+  return null;
 }
 
-export function getCurrentUser(): UserAccount | null {
-  const activeId = getActiveUserId();
-  if (!activeId) return null;
-  const users = getAllUsers();
-  return users.find((u) => u.id === activeId) || null;
-}
-
-export function registerUser(email: string, name: string, password: string, avatar: string = '🚀'): { success: boolean; error?: string; user?: UserAccount } {
-  const users = getAllUsers();
-  const trimmedEmail = email.trim().toLowerCase();
-  
-  if (!trimmedEmail || !trimmedEmail.includes('@')) {
-    return { success: false, error: '请输入有效的邮箱地址' };
-  }
-  if (!name.trim()) {
-    return { success: false, error: '请输入您的昵称' };
-  }
-  if (!password || password.length < 4) {
-    return { success: false, error: '密码长度至少需 4 位字符' };
-  }
-
-  const existing = users.find((u) => u.email.toLowerCase() === trimmedEmail);
-  if (existing) {
-    return { success: false, error: '该邮箱已被注册，请直接登录' };
+export function loadGuestDraft(): GuestDraftData {
+  try {
+    const raw = localStorage.getItem(GUEST_DRAFT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.cards) && parsed.cards.length > 0) {
+        const parsedDate =
+          typeof parsed.lastActiveDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.lastActiveDate)
+            ? parsed.lastActiveDate
+            : null;
+        return {
+          cards: hydrateStarterDefinitions(parsed.cards),
+          streak:
+            parsedDate && typeof parsed.streak === 'number' && parsed.streak > 0
+              ? Math.round(parsed.streak)
+              : 0,
+          lastActiveDate: parsedDate,
+        };
+      }
+    }
+  } catch {
+    // fallback below
   }
 
-  const newUser: UserAccount = {
-    id: `usr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-    email: trimmedEmail,
-    name: name.trim(),
-    avatar,
-    password,
-    dailyGoal: 5,
-    streak: 1,
-    createdAt: new Date().toISOString(),
-    cards: INITIAL_CARDS, // start with curated starter deck
+  const migrated = migrateLegacyStorageToGuestDraft();
+  if (migrated) return migrated;
+
+  return {
+    cards: INITIAL_CARDS,
+    streak: 0,
+    lastActiveDate: null,
   };
-
-  const updatedUsers = [...users, newUser];
-  saveAllUsers(updatedUsers);
-  setActiveUserId(newUser.id);
-  return { success: true, user: newUser };
 }
 
-export function loginUser(email: string, password: string): { success: boolean; error?: string; user?: UserAccount } {
-  const users = getAllUsers();
-  const trimmedEmail = email.trim().toLowerCase();
-
-  const user = users.find((u) => u.email.toLowerCase() === trimmedEmail);
-  if (!user) {
-    return { success: false, error: '该邮箱尚未注册，请先注册账号' };
+export function saveGuestDraft(
+  cards: ExpressionCard[],
+  streak: number,
+  lastActiveDate: string | null
+): void {
+  try {
+    localStorage.setItem(
+      GUEST_DRAFT_KEY,
+      JSON.stringify({
+        cards,
+        streak,
+        lastActiveDate,
+      })
+    );
+  } catch {
+    // ignore quota errors
   }
+}
 
-  if (user.password !== password) {
-    return { success: false, error: '密码错误，请重新输入' };
+export async function fetchSessionAndQuota(): Promise<{
+  user: UserAccount | null;
+  quota: QuotaStatus;
+}> {
+  return apiRequest<{ user: UserAccount | null; quota: QuotaStatus }>('/api/auth/me', {
+    method: 'GET',
+  });
+}
+
+export async function registerWithInvite(params: {
+  email: string;
+  name: string;
+  password: string;
+  avatar: string;
+  inviteCode: string;
+}): Promise<{ token: string; user: UserAccount; quota: QuotaStatus }> {
+  return apiRequest<{ token: string; user: UserAccount; quota: QuotaStatus }>(
+    '/api/auth/register',
+    {
+      method: 'POST',
+      body: params,
+    }
+  );
+}
+
+export async function loginWithPassword(params: {
+  email: string;
+  password: string;
+}): Promise<{ token: string; user: UserAccount; quota: QuotaStatus }> {
+  return apiRequest<{ token: string; user: UserAccount; quota: QuotaStatus }>(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      body: params,
+    }
+  );
+}
+
+export async function logoutSession(): Promise<void> {
+  try {
+    await apiRequest('/api/auth/logout', { method: 'POST' });
+  } catch {
+    // ignore network errors during logout
+  } finally {
+    setApiAuthToken(null);
   }
-
-  setActiveUserId(user.id);
-  return { success: true, user };
 }
 
-export function logoutUser(): void {
-  setActiveUserId(null);
+export async function updateServerProfile(updates: {
+  name?: string;
+  avatar?: string;
+  dailyGoal?: number;
+}): Promise<UserAccount> {
+  const res = await apiRequest<{ user: UserAccount }>('/api/auth/profile', {
+    method: 'PATCH',
+    body: updates,
+  });
+  return res.user;
 }
 
-export function updateUserProfile(userId: string, updates: Partial<Pick<UserAccount, 'name' | 'avatar' | 'dailyGoal'>>): UserAccount | null {
-  const users = getAllUsers();
-  const index = users.findIndex((u) => u.id === userId);
-  if (index === -1) return null;
+export async function recordServerCheckIn(date: string): Promise<{
+  user: UserAccount;
+  streak: number;
+  lastActiveDate: string;
+  incremented: boolean;
+}> {
+  return apiRequest<{
+    user: UserAccount;
+    streak: number;
+    lastActiveDate: string;
+    incremented: boolean;
+  }>('/api/auth/checkin', {
+    method: 'POST',
+    body: { date },
+  });
+}
 
-  users[index] = {
-    ...users[index],
-    ...updates,
+export async function syncLocalCardsToCloud(
+  localCards: ExpressionCard[],
+  streak: number,
+  lastActiveDate: string | null,
+  tokenOverride?: string
+): Promise<{
+  cards: ExpressionCard[];
+  syncedCardsCount: number;
+  syncedSentencesCount: number;
+  user: UserAccount | null;
+}> {
+  const res = await apiRequest<{
+    cards: ExpressionCard[];
+    syncedCardsCount: number;
+    syncedSentencesCount: number;
+    user: UserAccount | null;
+  }>('/api/cards/sync', {
+    method: 'POST',
+    body: { cards: localCards, streak, lastActiveDate },
+    tokenOverride,
+  });
+  return {
+    ...res,
+    cards: hydrateStarterDefinitions(res.cards || []),
   };
-  saveAllUsers(users);
-  return users[index];
 }
 
-export function saveUserCardsAndStreak(userId: string, cards: ExpressionCard[], streak: number): void {
-  const users = getAllUsers();
-  const index = users.findIndex((u) => u.id === userId);
-  if (index === -1) return;
+export async function fetchCloudCards(): Promise<ExpressionCard[]> {
+  const res = await apiRequest<{ cards: ExpressionCard[] }>('/api/cards', {
+    method: 'GET',
+  });
+  return hydrateStarterDefinitions(res.cards || []);
+}
 
-  users[index] = {
-    ...users[index],
-    cards,
-    streak,
-  };
-  saveAllUsers(users);
+export async function saveCloudCard(card: ExpressionCard): Promise<void> {
+  await apiRequest('/api/cards', {
+    method: 'POST',
+    body: { card },
+  });
+}
+
+export async function updateCloudCard(card: ExpressionCard): Promise<void> {
+  await apiRequest(`/api/cards/${encodeURIComponent(card.id)}`, {
+    method: 'PATCH',
+    body: { card },
+  });
+}
+
+export async function deleteCloudCard(cardId: string): Promise<void> {
+  await apiRequest(`/api/cards/${encodeURIComponent(cardId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function saveCloudSentence(
+  cardId: string,
+  record: UserSentenceRecord
+): Promise<void> {
+  await apiRequest(`/api/cards/${encodeURIComponent(cardId)}/sentences`, {
+    method: 'PUT',
+    body: { record },
+  });
 }

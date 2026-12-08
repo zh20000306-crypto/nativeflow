@@ -1,16 +1,24 @@
 import { ExpressionCard } from './card';
 
+export interface QuotaStatus {
+  mode: 'guest' | 'user';
+  used: number;
+  limit: number;
+  remaining: number;
+  resetLabel: string;
+}
+
 export interface UserAccount {
   id: string;
   email: string;
   name: string;
-  avatar: string; // e.g. "🦊", "🎓", "🚀", "🌟"
-  password: string; // stored credentials for authentication
-  dailyGoal: number; // target sentences per day (e.g. 3, 5, 10)
+  avatar: string;
+  dailyGoal: number;
   streak: number;
-  lastActiveDate?: string;
+  lastActiveDate?: string | null;
+  inviteCodeUsed?: string | null;
   createdAt: string;
-  cards: ExpressionCard[];
+  cards?: ExpressionCard[];
 }
 
 export interface AuthState {

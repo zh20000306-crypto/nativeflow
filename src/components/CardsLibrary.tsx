@@ -1,7 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Search,
-  Filter,
   Star,
   Volume2,
   Clock,
@@ -13,7 +12,6 @@ import {
   BookOpen,
   Plus,
   ArrowUpDown,
-  ExternalLink,
   FileText,
   Table,
   ChevronDown,
@@ -46,6 +44,7 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
     'all' | 'due' | 'learning' | 'mastered' | 'starred'
   >('all');
   const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [sortBy, setSortBy] = useState<'default' | 'due_first' | 'newest' | 'most_sentences'>('default');
 
   // Standardized categories: strictly 日常生活 and 职场
   const standardTags = ['日常生活', '职场'];
@@ -60,35 +59,60 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
     return '日常生活';
   };
 
-  // Filtered cards
-  const filteredCards = cards.filter((card) => {
-    // Search match
-    const matchesSearch =
-      card.expression.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      card.chineseMeaning.toLowerCase().includes(searchTerm.toLowerCase());
-    if (!matchesSearch) return false;
+  // Filtered and sorted cards
+  const normalizedQuery = searchTerm.trim().toLowerCase();
+  const filteredCards = cards
+    .filter((card) => {
+      if (normalizedQuery) {
+        const matchesExpr = card.expression.toLowerCase().includes(normalizedQuery);
+        const matchesMeaning = (card.chineseMeaning || '').toLowerCase().includes(normalizedQuery);
+        const matchesEngDef = (card.englishDefinition || '').toLowerCase().includes(normalizedQuery);
+        const matchesCollocations = (card.collocations || []).some(
+          (col) =>
+            (col.phrase || '').toLowerCase().includes(normalizedQuery) ||
+            (col.translation || '').toLowerCase().includes(normalizedQuery)
+        );
+        if (!matchesExpr && !matchesMeaning && !matchesEngDef && !matchesCollocations) {
+          return false;
+        }
+      }
 
-    // Tag filter (strictly 日常生活 or 职场)
-    if (tagFilter && getCardCategory(card) !== tagFilter) {
-      return false;
-    }
+      // Tag filter (strictly 日常生活 or 职场)
+      if (tagFilter && getCardCategory(card) !== tagFilter) {
+        return false;
+      }
 
-    // Status filter
-    if (filterMode === 'due') {
-      return isDue(card.nextReviewDate);
-    }
-    if (filterMode === 'learning') {
-      return card.masteryStage === 'learning' || card.masteryStage === 'new';
-    }
-    if (filterMode === 'mastered') {
-      return card.masteryStage === 'mastered';
-    }
-    if (filterMode === 'starred') {
-      return card.starred;
-    }
+      // Status filter
+      if (filterMode === 'due') {
+        return isDue(card.nextReviewDate);
+      }
+      if (filterMode === 'learning') {
+        return card.masteryStage === 'learning' || card.masteryStage === 'new';
+      }
+      if (filterMode === 'mastered') {
+        return card.masteryStage === 'mastered';
+      }
+      if (filterMode === 'starred') {
+        return card.starred;
+      }
 
-    return true;
-  });
+      return true;
+    })
+    .sort((a, b) => {
+      if (sortBy === 'due_first') {
+        const aDue = isDue(a.nextReviewDate) ? 0 : 1;
+        const bDue = isDue(b.nextReviewDate) ? 0 : 1;
+        if (aDue !== bDue) return aDue - bDue;
+        return (a.nextReviewDate || '').localeCompare(b.nextReviewDate || '');
+      }
+      if (sortBy === 'newest') {
+        return (b.createdAt || '').localeCompare(a.createdAt || '');
+      }
+      if (sortBy === 'most_sentences') {
+        return (b.userSentences?.length || 0) - (a.userSentences?.length || 0);
+      }
+      return 0;
+    });
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -113,6 +137,25 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
   };
 
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showExportMenu) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setShowExportMenu(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowExportMenu(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [showExportMenu]);
 
   const handleExportJSON = () => {
     const dataStr =
@@ -257,10 +300,11 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
 
         <div className="flex items-center space-x-2">
           {/* Export Dropdown */}
-          <div className="relative">
+          <div className="relative" ref={exportMenuRef}>
             <button
+              type="button"
               onClick={() => setShowExportMenu((prev) => !prev)}
-              className="px-3 py-2 rounded-xl bg-[#FFFEFA] dark:bg-stone-800 border border-[#EAE2D6] dark:border-stone-700 text-stone-700 dark:text-stone-300 hover:bg-[#FAF6F0] dark:hover:bg-stone-700 text-xs font-medium flex items-center space-x-1.5 transition-colors shadow-2xs cursor-pointer"
+              className="px-3 py-2 rounded-xl bg-[#FFFEFA] dark:bg-stone-800 border border-[#EAE2D6] dark:border-stone-700 text-stone-700 dark:text-stone-300 hover:bg-[#FAF6F0] dark:hover:bg-stone-700 text-xs font-medium flex items-center space-x-1.5 transition-colors shadow-2xs cursor-pointer whitespace-nowrap"
               title="多格式导出卡片"
             >
               <Download className="w-3.5 h-3.5" />
@@ -432,34 +476,53 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
           </button>
         </div>
 
-        {/* Tag pills - strictly 日常生活 and 职场 */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#EFE8DC] dark:border-stone-800 text-xs">
-          <span className="text-stone-400">标签分类：</span>
-          {tagFilter && (
-            <button
-              onClick={() => setTagFilter(null)}
-              className="text-[11px] px-2 py-0.5 rounded-md bg-[#EAE2D6] dark:bg-stone-700 text-stone-700 dark:text-stone-200 cursor-pointer"
-            >
-              ✕ 全部标签
-            </button>
-          )}
-          {standardTags.map((tag, idx) => {
-            const count = cards.filter((c) => getCardCategory(c) === tag).length;
-            return (
+        {/* Tag filters + Sort control */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#EFE8DC] dark:border-stone-800 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-stone-400">标签分类：</span>
+            {tagFilter && (
               <button
-                key={idx}
-                onClick={() => setTagFilter(tag === tagFilter ? null : tag)}
-                className={`text-[11px] px-2.5 py-0.5 rounded-lg border transition-colors cursor-pointer flex items-center space-x-1 ${
-                  tagFilter === tag
-                    ? 'border-amber-600 bg-[#F6EBDA] text-[#8A4B0F] dark:bg-amber-950/60 dark:text-amber-300 font-semibold'
-                    : 'border-[#EAE2D6] dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:border-amber-400'
-                }`}
+                type="button"
+                onClick={() => setTagFilter(null)}
+                className="text-[11px] px-2 py-0.5 rounded-md bg-[#EAE2D6] dark:bg-stone-700 text-stone-700 dark:text-stone-200 cursor-pointer"
               >
-                <span>#{tag}</span>
-                <span className="opacity-70 text-[10px] font-mono">({count})</span>
+                ✕ 全部标签
               </button>
-            );
-          })}
+            )}
+            {standardTags.map((tag, idx) => {
+              const count = cards.filter((c) => getCardCategory(c) === tag).length;
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => setTagFilter(tag === tagFilter ? null : tag)}
+                  className={`text-[11px] px-2.5 py-0.5 rounded-lg border transition-colors cursor-pointer flex items-center space-x-1 ${
+                    tagFilter === tag
+                      ? 'border-amber-600 bg-[#F6EBDA] text-[#8A4B0F] dark:bg-amber-950/60 dark:text-amber-300 font-semibold'
+                      : 'border-[#EAE2D6] dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:border-amber-400'
+                  }`}
+                >
+                  <span>#{tag}</span>
+                  <span className="opacity-70 text-[10px] font-mono tabular-nums">({count})</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center space-x-1.5 text-stone-500">
+            <ArrowUpDown className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+            <select
+              aria-label="卡片排序方式"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as any)}
+              className="text-xs px-2 py-1 rounded-lg border border-[#EAE2D6] dark:border-stone-700 bg-[#FAF6F0] dark:bg-stone-800 text-stone-700 dark:text-stone-200 focus:outline-none focus:ring-1 focus:ring-amber-500 cursor-pointer"
+            >
+              <option value="default">默认排序</option>
+              <option value="due_first">待复习优先</option>
+              <option value="newest">最近录入</option>
+              <option value="most_sentences">造句最多</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -473,12 +536,28 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
           <p className="text-xs text-stone-400 max-w-sm mx-auto">
             尝试更换搜索词或重置筛选条件，也可以立刻录入一条新的英语表达！
           </p>
-          <button
-            onClick={onNavigateToAdd}
-            className="mt-3 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-xs cursor-pointer"
-          >
-            录入新表达
-          </button>
+          <div className="flex items-center justify-center gap-2 pt-2">
+            {(searchTerm || filterMode !== 'all' || tagFilter) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchTerm('');
+                  setFilterMode('all');
+                  setTagFilter(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-[#F3ECE1] hover:bg-[#EAE2D6] dark:bg-stone-800 text-stone-700 dark:text-stone-200 text-xs font-medium cursor-pointer"
+              >
+                重置筛选
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onNavigateToAdd}
+              className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-xs cursor-pointer"
+            >
+              录入新表达
+            </button>
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -542,9 +621,11 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
                         </button>
                       ) : (
                         <button
+                          type="button"
                           onClick={(e) => handleDeleteWithConfirm(e, card)}
-                          className="p-1.5 rounded-lg text-stone-300 hover:text-rose-500 transition-colors opacity-0 group-hover:opacity-100 cursor-pointer"
+                          className="p-1.5 rounded-lg text-stone-400 sm:text-stone-300 hover:text-rose-500 transition-colors opacity-75 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
                           title="删除卡片"
+                          aria-label={`删除 ${card.expression}`}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>

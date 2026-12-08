@@ -1,38 +1,54 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Sparkles,
-  Search,
   Plus,
   RefreshCw,
   AlertCircle,
-  Lightbulb,
   CheckCircle2,
   ArrowRight,
   BookOpen,
   X,
+  Zap,
 } from 'lucide-react';
 import { ExpressionCard } from '../types/card';
+import { QuotaStatus } from '../types/user';
 import { CardView } from './CardView';
 import { formatDate } from '../utils/srs';
+import { postJson } from '../utils/api';
+import { createTelemetrySessionId, trackLearningEvent } from '../utils/telemetry';
 
 interface AddExpressionViewProps {
+  existingCards: ExpressionCard[];
+  quota?: QuotaStatus | null;
   onAddCard: (card: ExpressionCard) => void;
   onToggleStar: (id: string) => void;
+  onOpenExistingCard?: (card: ExpressionCard) => void;
+  onPracticeCard?: (cardId: string) => void;
+  onOpenAuth?: (mode?: 'login' | 'register') => void;
 }
 
 const QUICK_PRESETS = [
-  { text: 'sleep on it', label: '睡一觉明天再决定' },
-  { text: 'take a rain check', label: '改天再约/这次先放鸽子' },
-  { text: 'hit the spot', label: '正合心意/太解馋太爽了' },
   { text: 'down to earth', label: '接地气/随和好相处' },
   { text: 'ring a bell', label: '听起来耳熟/好像听过' },
   { text: 'once in a blue moon', label: '难得一遇/稀罕事' },
   { text: 'on cloud nine', label: '乐开花/开心到飞起' },
+  { text: 'under the weather', label: '有点不舒服/没精神' },
+  { text: 'break the ice', label: '打破僵局/热场破冰' },
+  { text: 'sleep on it', label: '睡一觉明天再决定' },
 ];
 
+function normalizeExpr(str: string): string {
+  return str.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
 export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
+  existingCards,
+  quota = null,
   onAddCard,
   onToggleStar,
+  onOpenExistingCard,
+  onPracticeCard,
+  onOpenAuth,
 }) => {
   const [inputExpression, setInputExpression] = useState('');
   const [contextHint, setContextHint] = useState('');
@@ -42,11 +58,32 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
   const [isSaved, setIsSaved] = useState(false);
   const [loadingStep, setLoadingStep] = useState(0);
 
+  const existingByKey = useMemo(() => {
+    const map = new Map<string, ExpressionCard>();
+    for (const c of existingCards) {
+      map.set(normalizeExpr(c.expression), c);
+    }
+    return map;
+  }, [existingCards]);
+
+  const matchedExistingCard = useMemo(() => {
+    const key = normalizeExpr(inputExpression);
+    if (!key) return null;
+    return existingByKey.get(key) || null;
+  }, [inputExpression, existingByKey]);
+
+  const duplicateOfGenerated = useMemo(() => {
+    if (!generatedCard) return null;
+    const found = existingByKey.get(normalizeExpr(generatedCard.expression));
+    if (!found || found.id === generatedCard.id) return null;
+    return found;
+  }, [generatedCard, existingByKey]);
+
   const LOADING_STEPS = [
-    '⚡ 正在提取国际音标 (IPA) 与地道中文释义...',
-    '🎯 正在精选 2 个最高频典型的应用场景与例句...',
-    '💡 正在拆解使用语感 (Nuance) 与高频地道搭配...',
-    '🇬🇧 正在生成柯林斯/牛津级英英双解释义...',
+    '正在提取国际音标 (IPA) 与地道中文释义...',
+    '正在精选 2 个最高频典型的生活场景与例句...',
+    '正在拆解使用语感 (Nuance) 与高频地道搭配...',
+    '正在生成柯林斯/牛津级英英双解释义...',
   ];
 
   const handleGenerate = async (exprToAnalyze?: string) => {
@@ -64,40 +101,10 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
     }, 700);
 
     try {
-      const res = await fetch('/api/analyze-expression', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          expression: expr,
-          contextHint: contextHint.trim() || undefined,
-        }),
+      const raw = await postJson<any>('/api/analyze-expression', {
+        expression: expr,
+        contextHint: contextHint.trim() || undefined,
       });
-
-      const responseText = await res.text();
-      let raw: any = null;
-      try {
-        raw = JSON.parse(responseText);
-      } catch {
-        throw new Error('AI 服务响应超时，系统已自动优化通道，请点击立即重试');
-      }
-
-      if (!res.ok) {
-        let rawErr = raw?.error || '解析服务暂时不可用，请稍后再试';
-        if (typeof rawErr === 'object') {
-          rawErr = rawErr?.message || JSON.stringify(rawErr);
-        }
-        if (
-          rawErr &&
-          (rawErr.includes('503') ||
-            rawErr.includes('high demand') ||
-            rawErr.includes('UNAVAILABLE') ||
-            rawErr.includes('overloaded') ||
-            rawErr.includes('timed out'))
-        ) {
-          throw new Error('AI 解析模型当前高频繁忙（已自动切换高速通道），请点击右侧按钮立即重试');
-        }
-        throw new Error(rawErr);
-      }
 
       const today = formatDate();
 
@@ -121,7 +128,7 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
         };
       }).filter((c: any) => c.phrase);
 
-      // Defensive normalization for examples (including all scenarios & scenarioDescription)
+      // Defensive normalization for examples (keep 2 highest-frequency scenarios)
       const normalizedExamples = (Array.isArray(raw.examples) ? raw.examples : []).map((eg: any) => {
         if (typeof eg === 'string') {
           const parenMatch = eg.match(/^(.*?)\s*[\(（](.*?)[\)）]\s*$/);
@@ -192,9 +199,29 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
     if (!generatedCard) return;
     onAddCard(generatedCard);
     setIsSaved(true);
+    trackLearningEvent({
+      eventType: 'card_added',
+      mode: 'add',
+      sessionId: createTelemetrySessionId('add'),
+      cardId: generatedCard.id,
+      meta: { expression: generatedCard.expression, register: generatedCard.register },
+    });
+  };
+
+  const handleResetForNext = () => {
+    setInputExpression('');
+    setContextHint('');
+    setGeneratedCard(null);
+    setIsSaved(false);
+    setErrorMsg(null);
   };
 
   const handleSelectPreset = (presetText: string) => {
+    const existing = existingByKey.get(normalizeExpr(presetText));
+    if (existing && onOpenExistingCard) {
+      onOpenExistingCard(existing);
+      return;
+    }
     setInputExpression(presetText);
     handleGenerate(presetText);
   };
@@ -215,16 +242,25 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
       {/* Input Card Container */}
       <div className="bg-[#FFFEFA] dark:bg-stone-900 rounded-3xl p-6 sm:p-8 border border-[#EAE2D6] dark:border-stone-800 shadow-sm space-y-5">
         <div className="space-y-2">
-          <label className="text-xs font-bold text-stone-700 dark:text-stone-300 uppercase tracking-wider">
-            英语表达 / 单词 / 习语 (English Expression)
-          </label>
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-xs font-bold text-stone-700 dark:text-stone-300 tracking-wide">
+              英语表达 / 单词 / 习语
+            </label>
+            {quota && (
+              <span className="text-[11px] font-mono tabular-nums text-stone-400">
+                {quota.mode === 'guest'
+                  ? `游客体验剩余 ${quota.remaining}/${quota.limit} 次 · 命中共享缓存免费`
+                  : `今日实时 AI 剩余 ${quota.remaining}/${quota.limit} 次 · 命中共享缓存免费`}
+              </span>
+            )}
+          </div>
           <div className="relative flex items-center">
             <input
               type="text"
               value={inputExpression}
               onChange={(e) => setInputExpression(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleGenerate()}
-              placeholder="例如：call it a day, sleep on it, hit the spot..."
+              placeholder="例如：down to earth, ring a bell, break the ice..."
               className="w-full px-4 py-3.5 pr-36 rounded-2xl border border-[#EAE2D6] dark:border-stone-700 bg-[#FAF6F0]/60 dark:bg-stone-800/50 text-stone-900 dark:text-stone-100 placeholder-stone-400 text-base font-serif focus:outline-none focus:ring-2 focus:ring-amber-500 transition-all"
               disabled={isLoading}
             />
@@ -247,9 +283,10 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
             )}
 
             <button
+              type="button"
               onClick={() => handleGenerate()}
               disabled={isLoading || !inputExpression.trim()}
-              className="absolute right-2 top-2 bottom-2 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:bg-stone-300 dark:disabled:bg-stone-800 text-white font-semibold text-xs sm:text-sm flex items-center space-x-1.5 transition-all shadow-sm cursor-pointer disabled:cursor-not-allowed"
+              className="absolute right-2 top-2 bottom-2 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:bg-stone-300 dark:disabled:bg-stone-800 text-white font-semibold text-xs sm:text-sm flex items-center space-x-1.5 transition-all shadow-sm cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
             >
               {isLoading ? (
                 <RefreshCw className="w-4 h-4 animate-spin" />
@@ -262,6 +299,64 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Duplicate Expression Detection Banner */}
+        {matchedExistingCard && !isLoading && (
+          <div className="p-3.5 rounded-2xl bg-[#F6EBDA]/80 dark:bg-amber-950/35 border border-amber-300/70 dark:border-amber-800/70 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="text-amber-950 dark:text-amber-200">
+              你的词库里已经收录了{' '}
+              <span className="font-serif font-bold">“{matchedExistingCard.expression}”</span>
+              <span className="text-stone-600 dark:text-stone-400">
+                （{matchedExistingCard.chineseMeaning}）
+              </span>
+              ，可直接查看或马上练习，无需重复录入。
+            </div>
+            <div className="flex items-center space-x-2 shrink-0">
+              {onOpenExistingCard && (
+                <button
+                  type="button"
+                  onClick={() => onOpenExistingCard(matchedExistingCard)}
+                  className="px-3 py-1.5 rounded-lg bg-[#FFFEFA] dark:bg-stone-800 border border-[#EAE2D6] dark:border-stone-700 text-stone-700 dark:text-stone-200 hover:border-amber-500 font-medium cursor-pointer whitespace-nowrap"
+                >
+                  查看详情
+                </button>
+              )}
+              {onPracticeCard && (
+                <button
+                  type="button"
+                  onClick={() => onPracticeCard(matchedExistingCard.id)}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold flex items-center space-x-1 cursor-pointer whitespace-nowrap"
+                >
+                  <span>立即去练这句</span>
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Quota Exhausted Gentle Banner */}
+        {quota && quota.remaining === 0 && (
+          <div className="p-3 rounded-xl bg-[#FAF6F0] dark:bg-stone-800/60 border border-[#EAE2D6] dark:border-stone-700 text-xs text-stone-600 dark:text-stone-300 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center space-x-1.5">
+              <Zap className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>
+                {quota.mode === 'guest'
+                  ? '2 次游客实时 AI 体验已用完（命中公共词典缓存仍免费），注册内测账号可解锁每日 5 次额度。'
+                  : '今日 5 次实时 AI 额度已用完（命中共享词典缓存仍可免费解析，明日自动刷新）。'}
+              </span>
+            </div>
+            {quota.mode === 'guest' && onOpenAuth && (
+              <button
+                type="button"
+                onClick={() => onOpenAuth('register')}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold text-[11px] shrink-0 cursor-pointer whitespace-nowrap"
+              >
+                邀请码注册
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Optional Context Input */}
         <div className="space-y-1.5">
@@ -294,20 +389,33 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
         {/* Quick presets */}
         <div className="pt-2">
           <div className="text-xs text-stone-400 dark:text-stone-500 mb-2 font-medium">
-            🔥 快速体验高频地道表达：
+            快速体验高频地道表达：
           </div>
           <div className="flex flex-wrap gap-2">
-            {QUICK_PRESETS.map((p, idx) => (
-              <button
-                key={idx}
-                onClick={() => handleSelectPreset(p.text)}
-                disabled={isLoading}
-                className="text-xs px-3 py-1.5 rounded-xl bg-[#FAF6F0] dark:bg-stone-800 hover:bg-[#F6EBDA] dark:hover:bg-amber-950/40 text-stone-700 dark:text-stone-300 hover:text-amber-900 dark:hover:text-amber-300 border border-[#EAE2D6] dark:border-stone-700/60 transition-colors flex items-center space-x-1 cursor-pointer"
-              >
-                <span className="font-serif font-semibold">{p.text}</span>
-                <span className="text-stone-400 text-[10px]">({p.label})</span>
-              </button>
-            ))}
+            {QUICK_PRESETS.map((p, idx) => {
+              const collected = existingByKey.has(normalizeExpr(p.text));
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => handleSelectPreset(p.text)}
+                  disabled={isLoading}
+                  className={`text-xs px-3 py-1.5 rounded-xl border transition-colors flex items-center space-x-1.5 cursor-pointer ${
+                    collected
+                      ? 'bg-[#F3ECE1]/70 dark:bg-stone-800/40 text-stone-500 dark:text-stone-400 border-[#EAE2D6] dark:border-stone-800 hover:border-amber-400'
+                      : 'bg-[#FAF6F0] dark:bg-stone-800 hover:bg-[#F6EBDA] dark:hover:bg-amber-950/40 text-stone-700 dark:text-stone-300 hover:text-amber-900 dark:hover:text-amber-300 border-[#EAE2D6] dark:border-stone-700/60'
+                  }`}
+                >
+                  <span className="font-serif font-semibold">{p.text}</span>
+                  <span className="text-stone-400 text-[10px]">({p.label})</span>
+                  {collected && (
+                    <span className="text-[10px] text-emerald-700 dark:text-emerald-400 font-medium">
+                      · 已收录
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -320,7 +428,7 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
             <button
               type="button"
               onClick={() => handleGenerate()}
-              className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium text-xs shrink-0 cursor-pointer shadow-sm"
+              className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium text-xs shrink-0 cursor-pointer shadow-sm whitespace-nowrap"
             >
               立即重试
             </button>
@@ -336,13 +444,13 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
           </div>
           <div className="space-y-2 max-w-md mx-auto">
             <h3 className="font-bold text-base text-stone-800 dark:text-stone-200">
-              极速深度解析中："{inputExpression}"
+              深度解析中："{inputExpression}"
             </h3>
-            <div className="inline-block px-3 py-1 rounded-full bg-[#F6EBDA] dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/60 text-[#8A4B0F] dark:text-amber-300 text-xs font-medium animate-pulse">
+            <p className="text-xs font-medium text-[#8A4B0F] dark:text-amber-300">
               {LOADING_STEPS[loadingStep]}
-            </div>
+            </p>
             <p className="text-[11px] text-stone-400 pt-1">
-              已启用极速轻量模型与零等待推理，通常仅需 1~2 秒
+              通常仅需 1~3 秒，热门表达命中缓存可毫秒返回
             </p>
           </div>
         </div>
@@ -351,26 +459,74 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
       {/* Generated Result Preview */}
       {generatedCard && (
         <div className="space-y-4 animate-in fade-in slide-in-from-bottom-3 duration-300">
-          <div className="flex items-center justify-between px-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             <div className="flex items-center space-x-2 text-xs text-stone-600 dark:text-stone-300 font-semibold">
-              <Sparkles className="w-4 h-4 text-amber-600" />
-              <span>卡片解析完成！请确认并保存至复习词库</span>
+              <BookOpen className="w-4 h-4 text-amber-600" />
+              <span>
+                {duplicateOfGenerated
+                  ? `词库中已存在 “${duplicateOfGenerated.expression}”`
+                  : isSaved
+                  ? '已保存到你的复习词库，现在就可以趁热练一句！'
+                  : '卡片解析完成！请确认并保存至复习词库'}
+              </span>
             </div>
 
             <div className="flex items-center space-x-2">
-              {!isSaved ? (
+              {duplicateOfGenerated ? (
+                <>
+                  {onOpenExistingCard && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenExistingCard(duplicateOfGenerated)}
+                      className="px-3.5 py-2 rounded-xl bg-[#F3ECE1] hover:bg-[#EAE2D6] dark:bg-stone-800 text-stone-700 dark:text-stone-200 text-xs font-medium cursor-pointer whitespace-nowrap"
+                    >
+                      查看已有词卡
+                    </button>
+                  )}
+                  {onPracticeCard && (
+                    <button
+                      type="button"
+                      onClick={() => onPracticeCard(duplicateOfGenerated.id)}
+                      className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold flex items-center space-x-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <span>立即去练这句</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </>
+              ) : !isSaved ? (
                 <button
+                  type="button"
                   onClick={handleSaveCard}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-md shadow-emerald-600/20 flex items-center space-x-1.5 cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-md shadow-emerald-600/20 flex items-center space-x-1.5 cursor-pointer whitespace-nowrap"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>加入我的复习词库</span>
                 </button>
               ) : (
-                <div className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold flex items-center space-x-1">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>已保存到词库</span>
-                </div>
+                <>
+                  <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 inline-flex items-center space-x-1 mr-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>已保存</span>
+                  </span>
+                  {onPracticeCard && (
+                    <button
+                      type="button"
+                      onClick={() => onPracticeCard(generatedCard.id)}
+                      className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-sm flex items-center space-x-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <span>立即去练这句</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleResetForNext}
+                    className="px-3.5 py-2 rounded-xl bg-[#F3ECE1] hover:bg-[#EAE2D6] dark:bg-stone-800 dark:hover:bg-stone-700 text-stone-700 dark:text-stone-200 text-xs font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    继续录入
+                  </button>
+                </>
               )}
             </div>
           </div>

@@ -2,11 +2,59 @@ import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import express, { NextFunction, Request, Response } from "express";
 import path from "path";
 import dotenv from "dotenv";
+import {
+  ALLOWED_EVENT_TYPES,
+  ALLOWED_MODES,
+  AnalyticsRange,
+  TelemetryEventType,
+  TelemetryMode,
+  checkLoginRateLimit,
+  claimInitialAdminPasscode,
+  clearFailedLoginAttempts,
+  createAdminSession,
+  getAdminAuthStatus,
+  getAiRequestLogs,
+  getAnalyticsOverview,
+  recordAiRequestLog,
+  recordFailedLoginAttempt,
+  recordLearningEvent,
+  revokeAdminSessionToken,
+  verifyAdminPasscode,
+  verifyAdminSessionToken,
+} from "./src/server/telemetryDb.ts";
+import {
+  checkAuthRateLimit,
+  checkCanConsumeAiQuota,
+  clearAuthFailures,
+  consumeAiQuota,
+  createInviteCode,
+  deleteUserCard,
+  ensureMvpTables,
+  getAdminBetaOverview,
+  getGlobalCachedExpression,
+  getQuotaStatus,
+  getUserById,
+  getUserCardsWithSentences,
+  loginBetaUser,
+  recordAuthFailure,
+  recordUserStudyCheckIn,
+  registerBetaUser,
+  revokeUserSessionToken,
+  saveGlobalCachedExpression,
+  syncLocalCardsToUser,
+  updateBetaUserProfile,
+  updateInviteCode,
+  upsertSentenceAttempt,
+  upsertUserCard,
+  verifyUserSessionToken,
+} from "./src/server/mvpDb.ts";
 
 dotenv.config();
 
+ensureMvpTables();
+
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
 
 const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY || "";
 if (!apiKey) {
@@ -54,13 +102,177 @@ function extractJsonText(raw?: string): string {
   return trimmed;
 }
 
+function getVisitorId(req: Request): string | null {
+  const headerVal = req.headers["x-visitor-id"];
+  if (typeof headerVal === "string" && headerVal.trim()) {
+    return headerVal.trim().slice(0, 80);
+  }
+  return null;
+}
+
+const SESSION_COOKIE_NAME = "nf_session";
+const SESSION_COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 days
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function getBearerToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  const token = authHeader.slice(7).trim();
+  return token || null;
+}
+
+function parseCookieValue(req: Request, name: string): string | null {
+  const header = req.headers.cookie;
+  if (!header || typeof header !== "string") return null;
+  const pairs = header.split(";");
+  for (const pair of pairs) {
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = pair.slice(0, eqIdx).trim();
+    if (key === name) {
+      const rawVal = pair.slice(eqIdx + 1).trim();
+      try {
+        return decodeURIComponent(rawVal) || null;
+      } catch {
+        return rawVal || null;
+      }
+    }
+  }
+  return null;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const proto = req.headers["x-forwarded-proto"];
+  if (typeof proto === "string") {
+    return proto.split(",")[0].trim().toLowerCase() === "https";
+  }
+  return Boolean(req.secure);
+}
+
+function setUserSessionCookie(req: Request, res: Response, token: string): void {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    `Max-Age=${SESSION_COOKIE_MAX_AGE}`,
+  ];
+  if (secure) {
+    parts.push("SameSite=None", "Secure", "Partitioned");
+  } else {
+    parts.push("SameSite=Lax");
+  }
+  res.append("Set-Cookie", parts.join("; "));
+}
+
+function clearUserSessionCookie(req: Request, res: Response): void {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    "Path=/",
+    "HttpOnly",
+    "Max-Age=0",
+  ];
+  if (secure) {
+    parts.push("SameSite=None", "Secure", "Partitioned");
+  } else {
+    parts.push("SameSite=Lax");
+  }
+  res.append("Set-Cookie", parts.join("; "));
+}
+
+function isCsrfSafeForCookieAuth(req: Request): boolean {
+  if (req.headers["x-requested-with"] === "NativeFlow-Client") {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const hostHeader = req.headers["x-forwarded-host"] || req.headers.host;
+  if (typeof origin === "string" && typeof hostHeader === "string") {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const expectedHost = hostHeader.split(",")[0].trim().toLowerCase();
+      if (originHost && expectedHost && originHost === expectedHost) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function resolveUserAuth(req: Request): { userId: string | null; viaCookie: boolean } {
+  const bearer = getBearerToken(req);
+  if (bearer) {
+    const uid = verifyUserSessionToken(bearer);
+    if (uid) return { userId: uid, viaCookie: false };
+  }
+  const cookieToken = parseCookieValue(req, SESSION_COOKIE_NAME);
+  if (cookieToken) {
+    const uid = verifyUserSessionToken(cookieToken);
+    if (uid) return { userId: uid, viaCookie: true };
+  }
+  return { userId: null, viaCookie: false };
+}
+
+function getOptionalUserId(req: Request): string | null {
+  return resolveUserAuth(req).userId;
+}
+
+function enforceAiQuotaOrRespond(req: Request, res: Response): {
+  allowed: boolean;
+  userId: string | null;
+  visitorId: string | null;
+  ip: string;
+} {
+  const userId = getOptionalUserId(req);
+  const visitorId = getVisitorId(req);
+  const ip = req.ip || "unknown";
+  const check = checkCanConsumeAiQuota({ userId, visitorId, ip });
+  if (!check.allowed) {
+    res.status(429).json({
+      error: check.error,
+      code: check.code,
+      quota: check.quota,
+    });
+    return { allowed: false, userId, visitorId, ip };
+  }
+  return { allowed: true, userId, visitorId, ip };
+}
+
+const requireUser = (req: Request, res: Response, next: NextFunction) => {
+  const { userId, viaCookie } = resolveUserAuth(req);
+  if (!userId) {
+    return res.status(401).json({ error: "请先登录内测账号后再进行云端同步操作" });
+  }
+  if (
+    viaCookie &&
+    MUTATING_METHODS.has(req.method.toUpperCase()) &&
+    !isCsrfSafeForCookieAuth(req)
+  ) {
+    return res.status(403).json({ error: "请求来源校验失败，请刷新页面后重试" });
+  }
+  (req as any).userId = userId;
+  return next();
+};
+
+function extractTokenUsage(response: any) {
+  const usage = response?.usageMetadata;
+  const promptTokens = Number(usage?.promptTokenCount || 0);
+  const outputTokens = Number(usage?.candidatesTokenCount || 0);
+  const totalTokens = Number(usage?.totalTokenCount || promptTokens + outputTokens);
+  return { promptTokens, outputTokens, totalTokens };
+}
+
 async function generateContentWithRetryAndFallback(params: {
   contents: any;
   config?: any;
 }) {
   let lastError: any = null;
+  let lastModel = CANDIDATE_MODELS[0];
 
   for (const model of CANDIDATE_MODELS) {
+    lastModel = model;
     try {
       const modelConfig = { ...(params.config || {}) };
       if (model === "gemini-4-hydrogen" && !modelConfig.thinkingConfig) {
@@ -75,7 +287,7 @@ async function generateContentWithRetryAndFallback(params: {
         12000,
         `Model ${model} timed out after 12s`
       );
-      return response;
+      return { response, modelUsed: model };
     } catch (err: any) {
       lastError = err;
       const errMsg = err?.message || String(err);
@@ -83,6 +295,9 @@ async function generateContentWithRetryAndFallback(params: {
     }
   }
 
+  if (lastError && typeof lastError === "object") {
+    lastError._lastModel = lastModel;
+  }
   throw lastError;
 }
 
@@ -120,13 +335,20 @@ function parseErrorMessage(error: any): string {
 
 // Endpoint: Analyze an English expression or word
 app.post("/api/analyze-expression", async (req: Request, res: Response) => {
+  const startTime = Date.now();
+  const visitorId = getVisitorId(req);
   try {
     const { expression, contextHint } = req.body;
     if (!expression || typeof expression !== "string") {
       return res.status(400).json({ error: "Missing or invalid expression" });
     }
 
-    const cacheKey = `v9_2examples_${expression.toLowerCase().trim()}_${(contextHint || "").toLowerCase().trim()}`;
+    const userId = getOptionalUserId(req);
+    const ip = req.ip || "unknown";
+    const promptVersion = "v9_2examples";
+    const globalKey = `${expression.toLowerCase().trim()}:::${(contextHint || "").toLowerCase().trim()}`;
+    const cacheKey = `${promptVersion}_${expression.toLowerCase().trim()}_${(contextHint || "").toLowerCase().trim()}`;
+
     if (analysisCache.has(cacheKey)) {
       const cached = analysisCache.get(cacheKey);
       if (
@@ -138,9 +360,42 @@ app.post("/api/analyze-expression", async (req: Request, res: Response) => {
         cached.collocations.length > 0 &&
         cached.collocations[0]?.phrase
       ) {
-        return res.json(cached);
+        recordAiRequestLog({
+          endpoint: "analyze-expression",
+          modelUsed: "memory-cache",
+          cacheHit: true,
+          status: "success",
+          httpStatus: 200,
+          latencyMs: Date.now() - startTime,
+          visitorId,
+        });
+        return res.json({ ...cached, _quota: getQuotaStatus({ userId, visitorId, ip }) });
       }
     }
+
+    // Persistent cross-user SQLite dictionary cache (0 tokens & 0 quota deducted)
+    const globalCached = getGlobalCachedExpression(globalKey, promptVersion);
+    if (
+      globalCached &&
+      Array.isArray(globalCached.examples) &&
+      globalCached.examples.length >= 1 &&
+      globalCached.examples[0]?.en
+    ) {
+      analysisCache.set(cacheKey, globalCached);
+      recordAiRequestLog({
+        endpoint: "analyze-expression",
+        modelUsed: "sqlite-global-cache",
+        cacheHit: true,
+        status: "success",
+        httpStatus: 200,
+        latencyMs: Date.now() - startTime,
+        visitorId,
+      });
+      return res.json({ ...globalCached, _quota: getQuotaStatus({ userId, visitorId, ip }) });
+    }
+
+    const quotaGate = enforceAiQuotaOrRespond(req, res);
+    if (!quotaGate.allowed) return;
 
     const prompt = `Analyze this English expression: "${expression}".
 ${contextHint ? `Context hint: ${contextHint}` : ""}
@@ -165,7 +420,7 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
   * "zh": accurate, natural Chinese translation
 - memoryHook: 1 memorable mnemonic hook or visual origin`;
 
-    const response = await generateContentWithRetryAndFallback({
+    const { response, modelUsed } = await generateContentWithRetryAndFallback({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -173,6 +428,7 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
     });
 
     const parsed = JSON.parse(extractJsonText(response.text));
+    const usage = extractTokenUsage(response);
 
     // Normalize collocations
     parsed.collocations = (Array.isArray(parsed.collocations) ? parsed.collocations : []).map((item: any) => {
@@ -245,21 +501,54 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
     }
 
     analysisCache.set(cacheKey, parsed);
-    return res.json(parsed);
+    saveGlobalCachedExpression(globalKey, promptVersion, parsed);
+    const updatedQuota = consumeAiQuota({
+      userId: quotaGate.userId,
+      visitorId: quotaGate.visitorId,
+      ip: quotaGate.ip,
+    });
+    recordAiRequestLog({
+      endpoint: "analyze-expression",
+      modelUsed,
+      cacheHit: false,
+      status: "success",
+      httpStatus: 200,
+      latencyMs: Date.now() - startTime,
+      promptTokens: usage.promptTokens,
+      outputTokens: usage.outputTokens,
+      totalTokens: usage.totalTokens,
+      visitorId,
+    });
+    return res.json({ ...parsed, _quota: updatedQuota });
   } catch (error: any) {
     console.error("Error analyzing expression:", error);
     const friendlyError = parseErrorMessage(error);
+    recordAiRequestLog({
+      endpoint: "analyze-expression",
+      modelUsed: error?._lastModel || CANDIDATE_MODELS[0],
+      cacheHit: false,
+      status: "error",
+      httpStatus: 503,
+      latencyMs: Date.now() - startTime,
+      errorMessage: error?.message || friendlyError,
+      visitorId,
+    });
     return res.status(503).json({ error: friendlyError });
   }
 });
 
 // Endpoint: Generate dynamic extra scenarios for an expression
 app.post("/api/generate-scenarios", async (req: Request, res: Response) => {
+  const startTime = Date.now();
+  const visitorId = getVisitorId(req);
   try {
     const { expression } = req.body;
     if (!expression) {
       return res.status(400).json({ error: "Missing expression" });
     }
+
+    const quotaGate = enforceAiQuotaOrRespond(req, res);
+    if (!quotaGate.allowed) return;
 
     const prompt = `Generate 3 fresh, diverse, realistic EVERYDAY LIFE situational practice prompts in Chinese for practicing the English expression "${expression}".
 Each scenario should be 1-2 sentences with an everyday-life category prefix like [朋友聚会], [周末出游], [居家生活], [咖啡闲聊], [美食探店], [购物砍价].
@@ -272,7 +561,7 @@ Return ONLY a valid JSON object:
   ]
 }`;
 
-    const response = await generateContentWithRetryAndFallback({
+    const { response, modelUsed } = await generateContentWithRetryAndFallback({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -280,15 +569,45 @@ Return ONLY a valid JSON object:
     });
 
     const parsed = JSON.parse(extractJsonText(response.text));
-    return res.json(parsed);
+    const usage = extractTokenUsage(response);
+    const updatedQuota = consumeAiQuota({
+      userId: quotaGate.userId,
+      visitorId: quotaGate.visitorId,
+      ip: quotaGate.ip,
+    });
+    recordAiRequestLog({
+      endpoint: "generate-scenarios",
+      modelUsed,
+      cacheHit: false,
+      status: "success",
+      httpStatus: 200,
+      latencyMs: Date.now() - startTime,
+      promptTokens: usage.promptTokens,
+      outputTokens: usage.outputTokens,
+      totalTokens: usage.totalTokens,
+      visitorId,
+    });
+    return res.json({ ...parsed, _quota: updatedQuota });
   } catch (error: any) {
     console.error("Error generating scenarios:", error);
+    recordAiRequestLog({
+      endpoint: "generate-scenarios",
+      modelUsed: error?._lastModel || CANDIDATE_MODELS[0],
+      cacheHit: false,
+      status: "error",
+      httpStatus: 500,
+      latencyMs: Date.now() - startTime,
+      errorMessage: error?.message || "Failed to generate scenarios",
+      visitorId,
+    });
     return res.status(500).json({ error: "Failed to generate scenarios" });
   }
 });
 
 // Endpoint: Deep sentence word-by-word breakdown, phonetics, and contextual definitions
 app.post("/api/analyze-sentence-words", async (req: Request, res: Response) => {
+  const startTime = Date.now();
+  const visitorId = getVisitorId(req);
   try {
     const { sentence, expression, translationHint } = req.body;
     if (!sentence || typeof sentence !== "string") {
@@ -297,8 +616,19 @@ app.post("/api/analyze-sentence-words", async (req: Request, res: Response) => {
 
     const cacheKey = `v1_sent_${sentence.toLowerCase().trim()}:::${(expression || "").toLowerCase().trim()}`;
     if (sentenceWordsCache.has(cacheKey)) {
+      recordAiRequestLog({
+        endpoint: "analyze-sentence-words",
+        modelUsed: "memory-cache",
+        cacheHit: true,
+        status: "success",
+        httpStatus: 200,
+        latencyMs: Date.now() - startTime,
+        visitorId,
+      });
       return res.json(sentenceWordsCache.get(cacheKey));
     }
+
+    // Lightweight in-card reading aid: cached and exempt from main 2-trial / 5-daily AI quota
 
     const safeSentence = sentence.replace(/"/g, '\\"');
     const prompt = `Analyze this English sentence for an English language learner:
@@ -331,7 +661,7 @@ Provide a structured linguistic and phonetic breakdown in strict JSON:
   "nuanceNote": "1-2 sentences in Chinese explaining why native speakers choose this wording, tone, and practical communicative effect"
 }`;
 
-    const response = await generateContentWithRetryAndFallback({
+    const { response, modelUsed } = await generateContentWithRetryAndFallback({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -339,6 +669,7 @@ Provide a structured linguistic and phonetic breakdown in strict JSON:
     });
 
     const parsed = JSON.parse(extractJsonText(response.text));
+    const usage = extractTokenUsage(response);
 
     // Defensive formatting
     if (!Array.isArray(parsed.tokens)) {
@@ -352,16 +683,40 @@ Provide a structured linguistic and phonetic breakdown in strict JSON:
     }
 
     sentenceWordsCache.set(cacheKey, parsed);
+    recordAiRequestLog({
+      endpoint: "analyze-sentence-words",
+      modelUsed,
+      cacheHit: false,
+      status: "success",
+      httpStatus: 200,
+      latencyMs: Date.now() - startTime,
+      promptTokens: usage.promptTokens,
+      outputTokens: usage.outputTokens,
+      totalTokens: usage.totalTokens,
+      visitorId,
+    });
     return res.json(parsed);
   } catch (error: any) {
     console.error("Error analyzing sentence words:", error);
     const friendlyError = parseErrorMessage(error);
+    recordAiRequestLog({
+      endpoint: "analyze-sentence-words",
+      modelUsed: error?._lastModel || CANDIDATE_MODELS[0],
+      cacheHit: false,
+      status: "error",
+      httpStatus: 503,
+      latencyMs: Date.now() - startTime,
+      errorMessage: error?.message || friendlyError,
+      visitorId,
+    });
     return res.status(503).json({ error: friendlyError });
   }
 });
 
 // Endpoint: Fast dictionary lookup for word selection (Daily English Listening style popover)
 app.post("/api/lookup-word", async (req: Request, res: Response) => {
+  const startTime = Date.now();
+  const visitorId = getVisitorId(req);
   try {
     const { word, sentenceContext } = req.body;
     if (!word || typeof word !== "string") {
@@ -375,8 +730,19 @@ app.post("/api/lookup-word", async (req: Request, res: Response) => {
 
     const cacheKey = `${cleanWord.toLowerCase()}:::${(sentenceContext || '').toLowerCase().slice(0, 80)}`;
     if (wordLookupCache.has(cacheKey)) {
+      recordAiRequestLog({
+        endpoint: "lookup-word",
+        modelUsed: "memory-cache",
+        cacheHit: true,
+        status: "success",
+        httpStatus: 200,
+        latencyMs: Date.now() - startTime,
+        visitorId,
+      });
       return res.json(wordLookupCache.get(cacheKey));
     }
+
+    // Lightweight tap-to-lookup dictionary aid: cached and exempt from main 2-trial / 5-daily AI quota
 
     const prompt = `Act as an authoritative English-Chinese dictionary (like Collins COBUILD, Oxford Advanced, 欧路/每日英语听力词典).
 Look up the word "${cleanWord}"${sentenceContext ? ` within this sentence context: "${sentenceContext}"` : ""}.
@@ -407,7 +773,7 @@ Return strictly structured JSON:
   "inflections": "e.g. 复数: -s | 过去式: -ed | 现在分词: -ing"
 }`;
 
-    const response = await generateContentWithRetryAndFallback({
+    const { response, modelUsed } = await generateContentWithRetryAndFallback({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -415,22 +781,47 @@ Return strictly structured JSON:
     });
 
     const parsed = JSON.parse(extractJsonText(response.text));
+    const usage = extractTokenUsage(response);
     if (!parsed.word) parsed.word = cleanWord;
     if (!parsed.lemma) parsed.lemma = cleanWord;
     if (!Array.isArray(parsed.definitions)) parsed.definitions = [];
     if (!Array.isArray(parsed.commonPhrases)) parsed.commonPhrases = [];
 
     wordLookupCache.set(cacheKey, parsed);
+    recordAiRequestLog({
+      endpoint: "lookup-word",
+      modelUsed,
+      cacheHit: false,
+      status: "success",
+      httpStatus: 200,
+      latencyMs: Date.now() - startTime,
+      promptTokens: usage.promptTokens,
+      outputTokens: usage.outputTokens,
+      totalTokens: usage.totalTokens,
+      visitorId,
+    });
     return res.json(parsed);
   } catch (error: any) {
     console.error("Error looking up word:", error);
     const friendlyError = parseErrorMessage(error);
+    recordAiRequestLog({
+      endpoint: "lookup-word",
+      modelUsed: error?._lastModel || CANDIDATE_MODELS[0],
+      cacheHit: false,
+      status: "error",
+      httpStatus: 503,
+      latencyMs: Date.now() - startTime,
+      errorMessage: error?.message || friendlyError,
+      visitorId,
+    });
     return res.status(503).json({ error: friendlyError });
   }
 });
 
 // Endpoint: High-fidelity natural AI voice generation (gemini-3.8-flash-lite-tts)
 app.post("/api/tts", async (req: Request, res: Response) => {
+  const startTime = Date.now();
+  const visitorId = getVisitorId(req);
   try {
     const { text, voice = "Kore" } = req.body;
     if (!text || typeof text !== "string") {
@@ -444,6 +835,15 @@ app.post("/api/tts", async (req: Request, res: Response) => {
 
     const cacheKey = `${voice}_${cleanText.toLowerCase()}`;
     if (ttsCache.has(cacheKey)) {
+      recordAiRequestLog({
+        endpoint: "tts",
+        modelUsed: "memory-cache",
+        cacheHit: true,
+        status: "success",
+        httpStatus: 200,
+        latencyMs: Date.now() - startTime,
+        visitorId,
+      });
       return res.json({ audio: ttsCache.get(cacheKey), format: "audio/wav" });
     }
 
@@ -482,16 +882,41 @@ app.post("/api/tts", async (req: Request, res: Response) => {
       throw new Error("No audio returned from Gemini TTS");
     }
 
+    const usage = extractTokenUsage(response);
     ttsCache.set(cacheKey, base64Audio);
+    recordAiRequestLog({
+      endpoint: "tts",
+      modelUsed: "gemini-3.8-flash-lite-tts",
+      cacheHit: false,
+      status: "success",
+      httpStatus: 200,
+      latencyMs: Date.now() - startTime,
+      promptTokens: usage.promptTokens,
+      outputTokens: usage.outputTokens,
+      totalTokens: usage.totalTokens,
+      visitorId,
+    });
     return res.json({ audio: base64Audio, format: "audio/wav" });
   } catch (error: any) {
     console.warn("TTS generation warning (client will use enhanced local voice):", error?.message || error);
+    recordAiRequestLog({
+      endpoint: "tts",
+      modelUsed: "gemini-3.8-flash-lite-tts",
+      cacheHit: false,
+      status: "error",
+      httpStatus: 503,
+      latencyMs: Date.now() - startTime,
+      errorMessage: error?.message || "TTS service unavailable",
+      visitorId,
+    });
     return res.status(503).json({ error: "TTS service unavailable, use local fallback" });
   }
 });
 
 // Endpoint: Evaluate user sentence (with scenario & reference example completeness check)
 app.post("/api/evaluate-sentence", async (req: Request, res: Response) => {
+  const startTime = Date.now();
+  const visitorId = getVisitorId(req);
   try {
     const {
       expression,
@@ -506,8 +931,20 @@ app.post("/api/evaluate-sentence", async (req: Request, res: Response) => {
 
     const cacheKey = `v7_complete_${expression.toLowerCase().trim()}:::${userSentence.toLowerCase().trim()}:::${(scenarioChinese || "").slice(0, 40)}:::${(referenceEnglish || "").slice(0, 40)}`;
     if (evaluationCache.has(cacheKey)) {
+      recordAiRequestLog({
+        endpoint: "evaluate-sentence",
+        modelUsed: "memory-cache",
+        cacheHit: true,
+        status: "success",
+        httpStatus: 200,
+        latencyMs: Date.now() - startTime,
+        visitorId,
+      });
       return res.json(evaluationCache.get(cacheKey));
     }
+
+    const quotaGate = enforceAiQuotaOrRespond(req, res);
+    if (!quotaGate.allowed) return;
 
     const hasScenarioTarget = Boolean(
       (scenarioChinese && String(scenarioChinese).trim()) ||
@@ -554,7 +991,7 @@ CRITICAL INSTRUCTION - TARGET EXPRESSION MUST BE PRESERVED AND MEANING MUST BE C
 
 Return ONLY valid JSON matching the schema.`;
 
-    const response = await generateContentWithRetryAndFallback({
+    const { response, modelUsed } = await generateContentWithRetryAndFallback({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -595,6 +1032,7 @@ Return ONLY valid JSON matching the schema.`;
     });
 
     const parsed = JSON.parse(extractJsonText(response.text));
+    const usage = extractTokenUsage(response);
 
     const validStatuses = new Set(["perfect", "natural", "minor_slip", "needs_work"]);
     const isComplete = typeof parsed.isSentenceComplete === "boolean" ? parsed.isSentenceComplete : true;
@@ -628,218 +1066,455 @@ Return ONLY valid JSON matching the schema.`;
     };
 
     evaluationCache.set(cacheKey, safeResult);
-    return res.json(safeResult);
+    const updatedQuota = consumeAiQuota({
+      userId: quotaGate.userId,
+      visitorId: quotaGate.visitorId,
+      ip: quotaGate.ip,
+    });
+    recordAiRequestLog({
+      endpoint: "evaluate-sentence",
+      modelUsed,
+      cacheHit: false,
+      status: "success",
+      httpStatus: 200,
+      latencyMs: Date.now() - startTime,
+      promptTokens: usage.promptTokens,
+      outputTokens: usage.outputTokens,
+      totalTokens: usage.totalTokens,
+      visitorId,
+    });
+    return res.json({ ...safeResult, _quota: updatedQuota });
   } catch (error: any) {
     console.error("Error evaluating sentence:", error);
     const friendlyError = parseErrorMessage(error);
+    recordAiRequestLog({
+      endpoint: "evaluate-sentence",
+      modelUsed: error?._lastModel || CANDIDATE_MODELS[0],
+      cacheHit: false,
+      status: "error",
+      httpStatus: 503,
+      latencyMs: Date.now() - startTime,
+      errorMessage: error?.message || friendlyError,
+      visitorId,
+    });
     return res.status(503).json({ error: friendlyError });
   }
 });
 
-// Endpoint: Generate coherent scenario for multiple expressions (Combo Synthesis Challenge)
-app.post("/api/generate-combo-scenario", async (req: Request, res: Response) => {
+
+// ============================================================================
+// Closed-Beta Telemetry & Admin-Only Analytics API
+// ============================================================================
+
+app.post("/api/telemetry/event", (req: Request, res: Response) => {
   try {
-    const { expressions } = req.body;
-    if (!expressions || !Array.isArray(expressions) || expressions.length === 0) {
-      return res.status(400).json({ error: "Missing or invalid expressions array" });
+    const { sessionId, visitorId, eventType, mode, cardId, meta } = req.body || {};
+    if (
+      typeof eventType !== "string" ||
+      !ALLOWED_EVENT_TYPES.has(eventType as TelemetryEventType)
+    ) {
+      return res.status(400).json({ error: "Invalid eventType" });
+    }
+    if (typeof mode !== "string" || !ALLOWED_MODES.has(mode as TelemetryMode)) {
+      return res.status(400).json({ error: "Invalid mode" });
+    }
+    if (typeof sessionId !== "string" || !sessionId.trim()) {
+      return res.status(400).json({ error: "Missing sessionId" });
     }
 
-    const itemsSummary = expressions
-      .map((item: any, idx: number) => {
-        if (typeof item === 'string') return `${idx + 1}. "${item}"`;
-        return `${idx + 1}. "${item.expression}" (${item.chineseMeaning || ''} · ${item.register || '日常'})`;
-      })
-      .join('\n');
+    const resolvedVisitorId =
+      (typeof visitorId === "string" && visitorId.trim()) ||
+      getVisitorId(req) ||
+      "anonymous";
 
-    const prompt = `You are an expert bilingual English curriculum architect and creative writer.
-Task: Create an authentic, vivid EVERYDAY LIFE Chinese situation scenario AND a concrete Chinese combo example paragraph (中文串联示例) that naturally weaves together ALL of the following target English expressions:
-${itemsSummary}
-
-Requirements:
-1. The scenario MUST be a coherent, realistic everyday-life situation (e.g. weekend trip with friends, rainy day plan changes, cozy café catch-up, shopping trip, family dinner, or unexpected travel moment).
-2. "chineseComboExample": Write a concrete, natural 2-3 sentence spoken Chinese example paragraph that demonstrates EXACTLY how a person strings all these ideas together in daily life. Inside the Chinese text, gently annotate where each target expression corresponds in parentheses like **改天再约 (take a rain check)** so the learner clearly sees the connection logic!
-3. "scenarioDescription": 1-2 sentences briefly explaining the scene background.
-4. "thoughtStarter": 1 sentence in Chinese guiding the structure.
-5. "modelParagraph": One authentic model English paragraph (2-3 sentences) translating that exact Chinese combo example naturally while explicitly keeping and using EVERY target expression (do NOT replace them with synonyms).
-
-Respond ONLY with valid JSON:
-{
-  "scenarioTitle": "4-8字生动生活场景标题，如：周末遇雨改约后的火锅局",
-  "scenarioCategory": "日常社交 / 周末出游 / 居家生活 / 美食探店 / 旅途奇遇",
-  "scenarioDescription": "1-2句生活背景交代",
-  "chineseComboExample": "2-3句接地气的中文串联示例（如：周末本来约好去野餐，但突然下起大雨，我们只好先改天再约 (take a rain check)。不过好的一面 (silver lining) 是大家改在家煮了顿热气腾腾的火锅，那口热汤喝下去真是太解馋太舒坦了 (hit the spot)！）",
-  "thoughtStarter": "1句构思结构提示",
-  "modelParagraph": "2-3句地道英文范例段落，纯正自然地融合全部目标表达"
-}`;
-
-    const response = await generateContentWithRetryAndFallback({
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-      },
+    recordLearningEvent({
+      sessionId,
+      visitorId: resolvedVisitorId,
+      eventType: eventType as TelemetryEventType,
+      mode: mode as TelemetryMode,
+      cardId: typeof cardId === "string" ? cardId : null,
+      meta: meta && typeof meta === "object" && !Array.isArray(meta) ? meta : null,
     });
 
-    const parsed = JSON.parse(extractJsonText(response.text));
-    const exprNames = expressions.map((e: any) => (typeof e === 'string' ? e : e.expression));
-    const fallbackZh =
-      exprNames.length >= 2
-        ? `周末本来打算出门逛逛，中途遇到点小插曲让我觉得不如先这样（${exprNames[0]}），结果顺便发现了一个意想不到的好去处，真是太合心意了（${exprNames[1]}）！`
-        : `在日常聊天中自然用出 ${exprNames.join('、')}，分享今天发生的生活小故事。`;
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("Error recording telemetry event:", err);
+    return res.status(500).json({ error: "Failed to record event" });
+  }
+});
 
-    const safeScenario = {
-      scenarioTitle: parsed.scenarioTitle || "真实生活中文串联示例",
-      scenarioCategory: parsed.scenarioCategory || "日常高频生活",
-      scenarioDescription:
-        parsed.scenarioDescription ||
-        `参考下方中文生活语境示例，试着用地道英文将这些表达顺畅串成一段日常分享。`,
-      chineseComboExample: parsed.chineseComboExample || fallbackZh,
-      thoughtStarter:
-        parsed.thoughtStarter ||
-        "构思建议：先交代生活小背景，再顺畅过渡到感受或临时决定。",
-      modelParagraph:
-        parsed.modelParagraph ||
-        `In everyday conversations with friends, connecting natural idioms like these helps you sound relaxed, warm, and genuinely fluent.`,
-    };
+const requireAdmin = (req: Request, res: Response, next: NextFunction) => {
+  const token = getBearerToken(req);
+  if (!verifyAdminSessionToken(token)) {
+    return res.status(401).json({ error: "管理员身份未认证或已过期，请重新验证" });
+  }
+  return next();
+};
 
-    return res.json(safeScenario);
-  } catch (error: any) {
-    console.error("Error generating combo scenario:", error);
-    const exprList = Array.isArray(req.body.expressions)
-      ? req.body.expressions.map((e: any) => (typeof e === 'string' ? e : e.expression))
-      : [];
-    const fallbackList = exprList.join('、') || '这些表达';
-    const fallbackZh =
-      exprList.length >= 2
-        ? `周末约朋友出门逛街走累了，本想先到这儿歇着（${exprList[0]}），后来临时看情况去了街角一家宝藏小店（${exprList[1]}），体验超级棒！`
-        : `试试用生活里发生的一件小事，把【${fallbackList}】自然串起来说一遍。`;
+app.get("/api/admin/auth/status", (req: Request, res: Response) => {
+  const status = getAdminAuthStatus();
+  const authenticated = verifyAdminSessionToken(getBearerToken(req));
+  return res.json({
+    ...status,
+    authenticated,
+  });
+});
 
+app.post("/api/admin/auth/setup", (req: Request, res: Response) => {
+  const clientIp = req.ip || "unknown";
+  const rateCheck = checkLoginRateLimit(clientIp);
+  if (!rateCheck.allowed) {
+    return res.status(429).json({
+      error: `尝试过于频繁，请在 ${rateCheck.retryAfterSeconds} 秒后重试`,
+    });
+  }
+
+  const passcode = typeof req.body?.passcode === "string" ? req.body.passcode : "";
+  const result = claimInitialAdminPasscode(passcode);
+  if (!result.ok) {
+    recordFailedLoginAttempt(clientIp);
+    return res.status(400).json({ error: result.error || "初始化失败" });
+  }
+
+  clearFailedLoginAttempts(clientIp);
+  const session = createAdminSession();
+  return res.json({ ok: true, token: session.token, expiresAt: session.expiresAt });
+});
+
+app.post("/api/admin/auth/login", (req: Request, res: Response) => {
+  const clientIp = req.ip || "unknown";
+  const rateCheck = checkLoginRateLimit(clientIp);
+  if (!rateCheck.allowed) {
+    return res.status(429).json({
+      error: `尝试过于频繁，请在 ${rateCheck.retryAfterSeconds} 秒后重试`,
+    });
+  }
+
+  const passcode = typeof req.body?.passcode === "string" ? req.body.passcode : "";
+  if (!verifyAdminPasscode(passcode)) {
+    recordFailedLoginAttempt(clientIp);
+    return res.status(401).json({ error: "管理员口令不正确" });
+  }
+
+  clearFailedLoginAttempts(clientIp);
+  const session = createAdminSession();
+  return res.json({ ok: true, token: session.token, expiresAt: session.expiresAt });
+});
+
+app.post("/api/admin/auth/logout", (req: Request, res: Response) => {
+  revokeAdminSessionToken(getBearerToken(req));
+  return res.json({ ok: true });
+});
+
+const VALID_RANGES = new Set<AnalyticsRange>(["today", "7d", "30d", "all"]);
+
+app.get("/api/admin/analytics/overview", requireAdmin, (req: Request, res: Response) => {
+  try {
+    const rawRange = String(req.query.range || "7d") as AnalyticsRange;
+    const range: AnalyticsRange = VALID_RANGES.has(rawRange) ? rawRange : "7d";
+    const overview = getAnalyticsOverview(range);
+    return res.json(overview);
+  } catch (err) {
+    console.error("Failed to query analytics overview:", err);
+    return res.status(500).json({ error: "统计数据查询失败" });
+  }
+});
+
+app.get("/api/admin/analytics/logs", requireAdmin, (req: Request, res: Response) => {
+  try {
+    const rawRange = String(req.query.range || "7d") as AnalyticsRange;
+    const range: AnalyticsRange = VALID_RANGES.has(rawRange) ? rawRange : "7d";
+    const endpoint = typeof req.query.endpoint === "string" ? req.query.endpoint : "all";
+    const rawStatus = String(req.query.status || "all");
+    const status =
+      rawStatus === "success" || rawStatus === "error" ? rawStatus : "all";
+    const rawCache = String(req.query.cache || "all");
+    const cacheFilter =
+      rawCache === "live" || rawCache === "cache" ? rawCache : "all";
+    const limit = Number(req.query.limit) || 100;
+
+    const logs = getAiRequestLogs({
+      range,
+      endpoint,
+      status,
+      cacheFilter,
+      limit,
+    });
+    return res.json({ logs });
+  } catch (err) {
+    console.error("Failed to query AI request logs:", err);
+    return res.status(500).json({ error: "请求流水查询失败" });
+  }
+});
+
+// ============================================================================
+// MVP Closed-Beta Auth, Quota, Cloud Cards Sync & Admin Beta Management API
+// ============================================================================
+
+app.get("/api/auth/me", (req: Request, res: Response) => {
+  try {
+    const userId = getOptionalUserId(req);
+    const visitorId = getVisitorId(req);
+    const ip = req.ip || "unknown";
+    const user = userId ? getUserById(userId) : null;
+    const quota = getQuotaStatus({ userId: user?.id || null, visitorId, ip });
+    return res.json({ user, quota });
+  } catch (err) {
+    console.error("Error in /api/auth/me:", err);
+    return res.status(500).json({ error: "获取账户状态失败" });
+  }
+});
+
+app.post("/api/auth/register", (req: Request, res: Response) => {
+  const clientIp = req.ip || "unknown";
+  const rate = checkAuthRateLimit(clientIp);
+  if (!rate.allowed) {
+    return res.status(429).json({
+      error: `尝试过于频繁，请在 ${rate.retryAfterSeconds} 秒后重试`,
+    });
+  }
+
+  try {
+    const { email, name, password, avatar, inviteCode } = req.body || {};
+    const result = registerBetaUser({
+      email: typeof email === "string" ? email : "",
+      name: typeof name === "string" ? name : "",
+      password: typeof password === "string" ? password : "",
+      avatar: typeof avatar === "string" ? avatar : "🦊",
+      inviteCode: typeof inviteCode === "string" ? inviteCode : "",
+    });
+
+    if (!result.ok) {
+      recordAuthFailure(clientIp);
+      return res.status(result.status).json({ error: result.error });
+    }
+
+    clearAuthFailures(clientIp);
+    setUserSessionCookie(req, res, result.token);
+    const quota = getQuotaStatus({ userId: result.user.id });
+    return res.status(201).json({
+      token: result.token,
+      user: result.user,
+      quota,
+    });
+  } catch (err) {
+    console.error("Error in /api/auth/register:", err);
+    return res.status(500).json({ error: "注册失败，请稍后重试" });
+  }
+});
+
+app.post("/api/auth/login", (req: Request, res: Response) => {
+  const clientIp = req.ip || "unknown";
+  const rate = checkAuthRateLimit(clientIp);
+  if (!rate.allowed) {
+    return res.status(429).json({
+      error: `尝试过于频繁，请在 ${rate.retryAfterSeconds} 秒后重试`,
+    });
+  }
+
+  try {
+    const { email, password } = req.body || {};
+    const result = loginBetaUser({
+      email: typeof email === "string" ? email : "",
+      password: typeof password === "string" ? password : "",
+    });
+
+    if (!result.ok) {
+      recordAuthFailure(clientIp);
+      return res.status(401).json({ error: result.error });
+    }
+
+    clearAuthFailures(clientIp);
+    setUserSessionCookie(req, res, result.token);
+    const quota = getQuotaStatus({ userId: result.user.id });
     return res.json({
-      scenarioTitle: "日常生活串联参考示例",
-      scenarioCategory: "生活社交",
-      scenarioDescription: `参考下方中文生活情境，尝试写出 2-3 句英文短篇，将【${fallbackList}】自然串联起来。`,
-      chineseComboExample: fallbackZh,
-      thoughtStarter: "先交代生活背景或突发小状况，随后说明大家的反应和决定，让故事自然流畅。",
-      modelParagraph: "",
+      token: result.token,
+      user: result.user,
+      quota,
     });
+  } catch (err) {
+    console.error("Error in /api/auth/login:", err);
+    return res.status(500).json({ error: "登录失败，请稍后重试" });
   }
 });
 
-// Endpoint: Evaluate combo paragraph (Multi-Expression Synergy)
-app.post("/api/evaluate-combo-sentence", async (req: Request, res: Response) => {
+app.post("/api/auth/logout", (req: Request, res: Response) => {
+  const { viaCookie } = resolveUserAuth(req);
+  if (viaCookie && !isCsrfSafeForCookieAuth(req)) {
+    return res.status(403).json({ error: "请求来源校验失败，请刷新页面后重试" });
+  }
+  revokeUserSessionToken(getBearerToken(req));
+  revokeUserSessionToken(parseCookieValue(req, SESSION_COOKIE_NAME));
+  clearUserSessionCookie(req, res);
+  return res.json({ ok: true });
+});
+
+app.post("/api/auth/checkin", requireUser, (req: Request, res: Response) => {
   try {
-    const { expressions, scenarioDescription, userParagraph } = req.body;
-    if (!expressions || !Array.isArray(expressions) || !userParagraph) {
-      return res.status(400).json({ error: "Missing required fields" });
+    const userId = String((req as any).userId);
+    const requestedDate = typeof req.body?.date === "string" ? req.body.date : undefined;
+    const result = recordUserStudyCheckIn(userId, requestedDate);
+    if (!result) {
+      return res.status(404).json({ error: "用户不存在" });
     }
+    return res.json(result);
+  } catch (err) {
+    console.error("Error recording study check-in:", err);
+    return res.status(500).json({ error: "打卡状态更新失败" });
+  }
+});
 
-    const expressionsText = expressions.map((e: string) => `- "${e}"`).join('\n');
-    const expressionsListStr = expressions.map((e: string) => `"${e}"`).join(', ');
-
-    const prompt = `You are a world-class bilingual English writing coach and native editor.
-Target English expressions that MUST be practiced and woven into the paragraph:
-${expressionsText}
-
-Scenario context provided:
-"${scenarioDescription || 'Real-world English context'}"
-
-User's submitted multi-expression sentence / paragraph:
-"${userParagraph}"
-
-CRITICAL MANDATE - ALL TARGET EXPRESSIONS MUST BE PRESERVED:
-1. The student is specifically training to connect these exact target expressions: ${expressionsListStr}.
-2. In "nativeAlternative", YOU MUST KEEP AND USE ALL OF THE TARGET EXPRESSIONS (${expressionsListStr}), allowing only legitimate grammatical conjugations (e.g. tense, gerund, or plural inflections).
-3. NEVER SUBSTITUTE OR REPLACE ANY OF THE TARGET EXPRESSIONS WITH OTHER WORDS OR SYNONYMS!
-   - Example: If a target expression is "hook up", DO NOT replace it with "meet with", "meet", "get together", or "catch up". Your rewrite MUST use "hook up"!
-   - Example: If a target expression is "call it a day", DO NOT replace it with "finish", "stop working", or "wrap up". Keep "call it a day"!
-   - Example: If a target expression is "hit the ground running", DO NOT replace it with "start immediately" or "take off". Keep "hit the ground running"!
-4. Your "nativeAlternative" must serve as an inspiring model showing how a master native writer naturally interweaves these EXACT target expressions together into an organic, cohesive narrative.
-
-Evaluate with high rigor and warm encouragement:
-1. Check each expression: Was it included? Was it used idiomatically in this exact context or was it forced/awkward?
-2. Cohesion and flow: Does the submission read like a cohesive, natural paragraph with good transitions, or just mechanically glued sentences?
-3. Grammar, punctuation, tense consistency, and natural collocations.
-
-Respond ONLY with valid JSON:
-{
-  "overallScore": 92,
-  "status": "perfect", // "perfect" (90-100) | "natural" (80-89) | "minor_slip" (70-79) | "needs_work" (<70)
-  "isAllUsed": true,
-  "expressionFeedbacks": [
-    {
-      "expression": "target expression",
-      "isUsed": true,
-      "isNatural": true,
-      "comment": "简短1句中文点评该表达在此处的运用地道程度"
+app.patch("/api/auth/profile", requireUser, (req: Request, res: Response) => {
+  try {
+    const userId = String((req as any).userId);
+    const { name, avatar, dailyGoal } = req.body || {};
+    const updated = updateBetaUserProfile(userId, {
+      name: typeof name === "string" ? name : undefined,
+      avatar: typeof avatar === "string" ? avatar : undefined,
+      dailyGoal: typeof dailyGoal === "number" ? dailyGoal : undefined,
+    });
+    if (!updated) {
+      return res.status(404).json({ error: "用户不存在" });
     }
-  ],
-  "cohesionAndFlow": "2句中文点评整段文字的逻辑转折、节奏感与衔接",
-  "nativeAlternative": "One cohesive, authentic native-speaker paragraph (2-3 sentences) integrating and preserving ALL target expressions (${expressionsListStr})",
-  "alternativeAnalysis": "1-2句中文分析母语者重写版在各目标表达的起承转合、语气自然度上的精妙之处",
-  "praisePoints": ["亮点1", "亮点2"]
-}`;
+    return res.json({ user: updated });
+  } catch (err) {
+    console.error("Error updating profile:", err);
+    return res.status(500).json({ error: "资料更新失败" });
+  }
+});
 
-    const response = await generateContentWithRetryAndFallback({
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-      },
+app.get("/api/cards", requireUser, (req: Request, res: Response) => {
+  try {
+    const userId = String((req as any).userId);
+    const cards = getUserCardsWithSentences(userId);
+    return res.json({ cards });
+  } catch (err) {
+    console.error("Error fetching cloud cards:", err);
+    return res.status(500).json({ error: "读取云端词库失败" });
+  }
+});
+
+app.post("/api/cards/sync", requireUser, (req: Request, res: Response) => {
+  try {
+    const userId = String((req as any).userId);
+    const { cards: localCards, streak, lastActiveDate } = req.body || {};
+    const result = syncLocalCardsToUser(
+      userId,
+      Array.isArray(localCards) ? localCards : [],
+      typeof streak === "number" ? streak : undefined,
+      typeof lastActiveDate === "string" ? lastActiveDate : undefined
+    );
+    return res.json(result);
+  } catch (err) {
+    console.error("Error syncing local cards:", err);
+    return res.status(500).json({ error: "云端词库合并同步失败" });
+  }
+});
+
+app.post("/api/cards", requireUser, (req: Request, res: Response) => {
+  try {
+    const userId = String((req as any).userId);
+    const card = req.body?.card || req.body;
+    if (!card || typeof card.id !== "string" || !card.id.trim()) {
+      return res.status(400).json({ error: "Invalid card payload" });
+    }
+    upsertUserCard(userId, card);
+    return res.status(201).json({ ok: true, id: card.id });
+  } catch (err) {
+    console.error("Error creating cloud card:", err);
+    return res.status(500).json({ error: "保存词卡失败" });
+  }
+});
+
+app.patch("/api/cards/:cardId", requireUser, (req: Request, res: Response) => {
+  try {
+    const userId = String((req as any).userId);
+    const cardId = String(req.params.cardId || "").trim();
+    const card = req.body?.card || req.body;
+    if (!cardId || !card || typeof card !== "object") {
+      return res.status(400).json({ error: "Invalid card update payload" });
+    }
+    upsertUserCard(userId, { ...card, id: cardId });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("Error updating cloud card:", err);
+    return res.status(500).json({ error: "更新词卡失败" });
+  }
+});
+
+app.delete("/api/cards/:cardId", requireUser, (req: Request, res: Response) => {
+  try {
+    const userId = String((req as any).userId);
+    const cardId = String(req.params.cardId || "").trim();
+    if (!cardId) {
+      return res.status(400).json({ error: "Missing cardId" });
+    }
+    const deleted = deleteUserCard(userId, cardId);
+    return res.json({ ok: true, deleted });
+  } catch (err) {
+    console.error("Error deleting cloud card:", err);
+    return res.status(500).json({ error: "删除词卡失败" });
+  }
+});
+
+app.put("/api/cards/:cardId/sentences", requireUser, (req: Request, res: Response) => {
+  try {
+    const userId = String((req as any).userId);
+    const cardId = String(req.params.cardId || "").trim();
+    const record = req.body?.record || req.body;
+    if (!cardId || !record || typeof record.id !== "string" || !record.sentence) {
+      return res.status(400).json({ error: "Invalid sentence record payload" });
+    }
+    const { isNew } = upsertSentenceAttempt(userId, cardId, record);
+    return res.json({ ok: true, isNew });
+  } catch (err) {
+    console.error("Error saving sentence attempt:", err);
+    return res.status(500).json({ error: "保存历史造句失败" });
+  }
+});
+
+app.get("/api/admin/beta/overview", requireAdmin, (_req: Request, res: Response) => {
+  try {
+    return res.json(getAdminBetaOverview());
+  } catch (err) {
+    console.error("Error loading admin beta overview:", err);
+    return res.status(500).json({ error: "内测管理数据加载失败" });
+  }
+});
+
+app.post("/api/admin/beta/invites", requireAdmin, (req: Request, res: Response) => {
+  try {
+    const { code, maxUses, note } = req.body || {};
+    const result = createInviteCode({
+      code: typeof code === "string" ? code : undefined,
+      maxUses: typeof maxUses === "number" ? maxUses : Number(maxUses) || 20,
+      note: typeof note === "string" ? note : "",
     });
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error });
+    }
+    return res.status(201).json({ invite: result.invite });
+  } catch (err) {
+    console.error("Error creating invite code:", err);
+    return res.status(500).json({ error: "创建邀请码失败" });
+  }
+});
 
-    const parsed = JSON.parse(extractJsonText(response.text));
-
-    // Defensive mapping for expressionFeedbacks
-    const expressionFeedbacks = expressions.map((expr: string) => {
-      const found = Array.isArray(parsed.expressionFeedbacks)
-        ? parsed.expressionFeedbacks.find(
-            (item: any) =>
-              item?.expression &&
-              item.expression.toLowerCase().includes(expr.toLowerCase())
-          )
-        : null;
-
-      const userTextLower = userParagraph.toLowerCase();
-      const detectedInText = userTextLower.includes(expr.toLowerCase());
-
-      return {
-        expression: expr,
-        isUsed: found ? Boolean(found.isUsed) : detectedInText,
-        isNatural: found ? Boolean(found.isNatural) : true,
-        comment:
-          found?.comment ||
-          (detectedInText
-            ? "在上下文中自然出现，表意清晰。"
-            : "未在提交段落中明显检测到该表达，建议尝试融入。"),
-      };
+app.patch("/api/admin/beta/invites/:code", requireAdmin, (req: Request, res: Response) => {
+  try {
+    const code = String(req.params.code || "").trim();
+    const { isActive, maxUses } = req.body || {};
+    const ok = updateInviteCode(code, {
+      isActive: typeof isActive === "boolean" ? isActive : undefined,
+      maxUses: typeof maxUses === "number" ? maxUses : undefined,
     });
-
-    const safeResult = {
-      overallScore: typeof parsed.overallScore === 'number' ? parsed.overallScore : 88,
-      status: parsed.status || "natural",
-      isAllUsed:
-        typeof parsed.isAllUsed === 'boolean'
-          ? parsed.isAllUsed
-          : expressionFeedbacks.every((f: any) => f.isUsed),
-      expressionFeedbacks,
-      cohesionAndFlow:
-        parsed.cohesionAndFlow ||
-        "段落行文连贯，上下文语境过渡自然，成功将多个目标表达融于一体。",
-      nativeAlternative:
-        parsed.nativeAlternative ||
-        `Connecting these key thoughts together makes your message sound clear, polished, and confident.`,
-      alternativeAnalysis:
-        parsed.alternativeAnalysis ||
-        "母语者重构版本更加注重句子之间的因果承接与口语松弛感，避免了生硬拼凑。",
-      praisePoints:
-        Array.isArray(parsed.praisePoints) && parsed.praisePoints.length > 0
-          ? parsed.praisePoints
-          : ["成功跨表达融会贯通", "语境真实鲜活"],
-    };
-
-    return res.json(safeResult);
-  } catch (error: any) {
-    console.error("Error evaluating combo sentence:", error);
-    const friendlyError = parseErrorMessage(error);
-    return res.status(503).json({ error: friendlyError });
+    if (!ok) {
+      return res.status(404).json({ error: "邀请码不存在" });
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("Error updating invite code:", err);
+    return res.status(500).json({ error: "更新邀请码状态失败" });
   }
 });
 

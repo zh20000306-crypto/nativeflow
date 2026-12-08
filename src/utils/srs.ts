@@ -22,6 +22,59 @@ export function isDue(nextReviewDate: string): boolean {
   return nextReviewDate <= today;
 }
 
+export function getEffectiveStreak(
+  streak: number,
+  lastActiveDate: string | null | undefined,
+  todayStr: string = formatDate()
+): number {
+  const safeStreak = Math.max(0, Math.round(Number(streak || 0)));
+  if (safeStreak <= 0 || !lastActiveDate) return 0;
+  const yesterday = addDays(todayStr, -1);
+  if (lastActiveDate >= yesterday) {
+    return safeStreak;
+  }
+  return 0;
+}
+
+export function applyDailyCheckIn(
+  currentStreak: number,
+  lastActiveDate: string | null | undefined,
+  todayStr: string = formatDate()
+): { streak: number; lastActiveDate: string; incremented: boolean } {
+  const safeStreak = Math.max(0, Math.round(Number(currentStreak || 0)));
+  const yesterday = addDays(todayStr, -1);
+
+  if (lastActiveDate === todayStr) {
+    return {
+      streak: Math.max(1, safeStreak),
+      lastActiveDate: todayStr,
+      incremented: safeStreak < 1,
+    };
+  }
+
+  if (lastActiveDate === yesterday) {
+    return {
+      streak: Math.max(1, safeStreak) + 1,
+      lastActiveDate: todayStr,
+      incremented: true,
+    };
+  }
+
+  if (lastActiveDate && lastActiveDate > todayStr) {
+    return {
+      streak: Math.max(1, safeStreak),
+      lastActiveDate,
+      incremented: false,
+    };
+  }
+
+  return {
+    streak: 1,
+    lastActiveDate: todayStr,
+    incremented: true,
+  };
+}
+
 /**
  * Calculates next interval and ease factor based on SM-2 / Ebbinghaus intervals
  * Grades:

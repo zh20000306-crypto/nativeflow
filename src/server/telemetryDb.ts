@@ -1,0 +1,877 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+export type TelemetryEventType =
+  | "review_session_started"
+  | "review_card_shown"
+  | "review_card_completed"
+  | "review_batch_completed"
+  | "sentence_prompt_shown"
+  | "sentence_submitted"
+  | "combo_prompt_shown"
+  | "combo_submitted"
+  | "card_added";
+
+export type TelemetryMode = "lite" | "flashcard" | "combo" | "add";
+export type AnalyticsRange = "today" | "7d" | "30d" | "all";
+
+export const ALLOWED_EVENT_TYPES = new Set<TelemetryEventType>([
+  "review_session_started",
+  "review_card_shown",
+  "review_card_completed",
+  "review_batch_completed",
+  "sentence_prompt_shown",
+  "sentence_submitted",
+  "combo_prompt_shown",
+  "combo_submitted",
+  "card_added",
+]);
+
+export const ALLOWED_MODES = new Set<TelemetryMode>([
+  "lite",
+  "flashcard",
+  "combo",
+  "add",
+]);
+
+export interface LearningEventInput {
+  sessionId: string;
+  visitorId: string;
+  eventType: TelemetryEventType;
+  mode: TelemetryMode;
+  cardId?: string | null;
+  meta?: Record<string, unknown> | null;
+}
+
+export interface AiRequestLogInput {
+  endpoint: string;
+  modelUsed: string;
+  cacheHit: boolean;
+  status: "success" | "error";
+  httpStatus: number;
+  latencyMs: number;
+  promptTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  errorMessage?: string | null;
+  visitorId?: string | null;
+}
+
+const DATA_DIR = path.resolve(process.cwd(), "data");
+const DB_PATH = path.resolve(DATA_DIR, "nativeflow-telemetry.db");
+
+let dbInstance: DatabaseSync | null = null;
+
+export function getDb(): DatabaseSync {
+  if (dbInstance) return dbInstance;
+
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const db = new DatabaseSync(DB_PATH);
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA busy_timeout = 5000;");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS admin_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS learning_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      visitor_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      card_id TEXT,
+      meta_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_learning_events_created_at ON learning_events(created_at);
+    CREATE INDEX IF NOT EXISTS idx_learning_events_event_type ON learning_events(event_type);
+    CREATE INDEX IF NOT EXISTS idx_learning_events_session_id ON learning_events(session_id);
+
+    CREATE TABLE IF NOT EXISTS ai_request_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      endpoint TEXT NOT NULL,
+      model_used TEXT NOT NULL,
+      cache_hit INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL,
+      http_status INTEGER NOT NULL,
+      latency_ms INTEGER NOT NULL,
+      prompt_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      error_message TEXT,
+      visitor_id TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ai_logs_created_at ON ai_request_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_ai_logs_endpoint ON ai_request_logs(endpoint);
+    CREATE INDEX IF NOT EXISTS idx_ai_logs_status ON ai_request_logs(status);
+  `);
+
+  dbInstance = db;
+  return db;
+}
+
+// ============================================================================
+// Admin Passcode & In-Memory Bearer Sessions
+// ============================================================================
+
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const adminSessions = new Map<string, { expiresAt: number }>();
+
+const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_LOGIN_ATTEMPTS = 10;
+const loginAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
+
+function getEnvPasscode(): string {
+  return (process.env.ADMIN_PASSCODE || "").trim();
+}
+
+function hashPasscode(passcode: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(passcode, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+
+function verifyPasscodeHash(passcode: string, stored: string): boolean {
+  const parts = stored.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  try {
+    const expected = Buffer.from(keyHex, "hex");
+    const actual = crypto.scryptSync(passcode, salt, expected.length);
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+function timingSafeCompareStrings(a: string, b: string): boolean {
+  const hashA = crypto.createHash("sha256").update(a).digest();
+  const hashB = crypto.createHash("sha256").update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function getStoredPasscodeHash(): string | null {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT value FROM admin_settings WHERE key = ?")
+    .get("admin_passcode_hash") as { value?: string } | undefined;
+  return typeof row?.value === "string" && row.value.length > 0 ? row.value : null;
+}
+
+export function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterSeconds: number } {
+  const now = Date.now();
+  const entry = loginAttemptsByIp.get(ip);
+  if (!entry || now > entry.resetAt) {
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+  if (entry.count >= MAX_LOGIN_ATTEMPTS) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)),
+    };
+  }
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+export function recordFailedLoginAttempt(ip: string): void {
+  const now = Date.now();
+  const entry = loginAttemptsByIp.get(ip);
+  if (!entry || now > entry.resetAt) {
+    loginAttemptsByIp.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+export function clearFailedLoginAttempts(ip: string): void {
+  loginAttemptsByIp.delete(ip);
+}
+
+export function getAdminAuthStatus(): { configuredByEnv: boolean; needsSetup: boolean } {
+  const envPasscode = getEnvPasscode();
+  if (envPasscode.length > 0) {
+    return { configuredByEnv: true, needsSetup: false };
+  }
+  const stored = getStoredPasscodeHash();
+  return { configuredByEnv: false, needsSetup: !stored };
+}
+
+export function claimInitialAdminPasscode(passcode: string): { ok: boolean; error?: string } {
+  if (getEnvPasscode().length > 0) {
+    return { ok: false, error: "环境变量已配置管理员口令，请直接登录" };
+  }
+  const trimmed = passcode.trim();
+  if (trimmed.length < 6 || trimmed.length > 128) {
+    return { ok: false, error: "管理员口令长度需在 6 至 128 位之间" };
+  }
+
+  const db = getDb();
+  const hashed = hashPasscode(trimmed);
+  const nowIso = new Date().toISOString();
+  const result = db
+    .prepare(
+      "INSERT OR IGNORE INTO admin_settings (key, value, updated_at) VALUES (?, ?, ?)"
+    )
+    .run("admin_passcode_hash", hashed, nowIso);
+
+  if (!result.changes) {
+    return { ok: false, error: "管理员口令已完成初始化，请直接登录" };
+  }
+  return { ok: true };
+}
+
+export function verifyAdminPasscode(passcode: string): boolean {
+  const trimmed = passcode.trim();
+  if (!trimmed) return false;
+
+  const envPasscode = getEnvPasscode();
+  if (envPasscode.length > 0) {
+    return timingSafeCompareStrings(trimmed, envPasscode);
+  }
+
+  const stored = getStoredPasscodeHash();
+  if (!stored) return false;
+  return verifyPasscodeHash(trimmed, stored);
+}
+
+export function createAdminSession(): { token: string; expiresAt: string } {
+  const now = Date.now();
+  // Clean up expired sessions
+  for (const [k, v] of adminSessions.entries()) {
+    if (v.expiresAt <= now) {
+      adminSessions.delete(k);
+    }
+  }
+  const token = crypto.randomBytes(32).toString("hex");
+  const expiresAt = now + SESSION_TTL_MS;
+  adminSessions.set(token, { expiresAt });
+  return { token, expiresAt: new Date(expiresAt).toISOString() };
+}
+
+export function verifyAdminSessionToken(token: string | undefined | null): boolean {
+  if (!token) return false;
+  const session = adminSessions.get(token);
+  if (!session) return false;
+  if (session.expiresAt <= Date.now()) {
+    adminSessions.delete(token);
+    return false;
+  }
+  return true;
+}
+
+export function revokeAdminSessionToken(token: string | undefined | null): void {
+  if (token) {
+    adminSessions.delete(token);
+  }
+}
+
+// ============================================================================
+// Telemetry Writes
+// ============================================================================
+
+function safeTruncate(val: unknown, maxLen: number): string {
+  if (typeof val !== "string") return "";
+  return val.trim().slice(0, maxLen);
+}
+
+export function recordLearningEvent(input: LearningEventInput): void {
+  try {
+    const db = getDb();
+    const sessionId = safeTruncate(input.sessionId, 80) || "unknown_session";
+    const visitorId = safeTruncate(input.visitorId, 80) || "anonymous";
+    const cardId = input.cardId ? safeTruncate(input.cardId, 160) : null;
+
+    let metaJson: string | null = null;
+    if (input.meta && typeof input.meta === "object") {
+      try {
+        const serialized = JSON.stringify(input.meta);
+        metaJson = serialized.length <= 1000 ? serialized : serialized.slice(0, 1000);
+      } catch {
+        metaJson = null;
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO learning_events
+        (session_id, visitor_id, event_type, mode, card_id, meta_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      sessionId,
+      visitorId,
+      input.eventType,
+      input.mode,
+      cardId,
+      metaJson,
+      new Date().toISOString()
+    );
+  } catch (err) {
+    console.error("Failed to record learning event:", err);
+  }
+}
+
+export function recordAiRequestLog(input: AiRequestLogInput): void {
+  try {
+    const db = getDb();
+    const endpoint = safeTruncate(input.endpoint, 80) || "unknown";
+    const modelUsed = safeTruncate(input.modelUsed, 80) || "unknown";
+    const status = input.status === "error" ? "error" : "success";
+    const httpStatus = Number.isFinite(input.httpStatus) ? Math.round(input.httpStatus) : 200;
+    const latencyMs = Math.max(0, Math.round(Number(input.latencyMs) || 0));
+    const promptTokens = Math.max(0, Math.round(Number(input.promptTokens) || 0));
+    const outputTokens = Math.max(0, Math.round(Number(input.outputTokens) || 0));
+    const totalTokens = Math.max(
+      0,
+      Math.round(Number(input.totalTokens) || promptTokens + outputTokens)
+    );
+    const errorMessage = input.errorMessage ? safeTruncate(input.errorMessage, 300) : null;
+    const visitorId = input.visitorId ? safeTruncate(input.visitorId, 80) : null;
+
+    db.prepare(
+      `INSERT INTO ai_request_logs
+        (endpoint, model_used, cache_hit, status, http_status, latency_ms,
+         prompt_tokens, output_tokens, total_tokens, error_message, visitor_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      endpoint,
+      modelUsed,
+      input.cacheHit ? 1 : 0,
+      status,
+      httpStatus,
+      latencyMs,
+      promptTokens,
+      outputTokens,
+      totalTokens,
+      errorMessage,
+      visitorId,
+      new Date().toISOString()
+    );
+  } catch (err) {
+    console.error("Failed to record AI request log:", err);
+  }
+}
+
+// ============================================================================
+// Analytics Queries
+// ============================================================================
+
+function getRangeSinceIso(range: AnalyticsRange): string | null {
+  const now = new Date();
+  if (range === "today") {
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    return start.toISOString();
+  }
+  if (range === "7d") {
+    return new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  }
+  if (range === "30d") {
+    return new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  }
+  return null;
+}
+
+function calcPercentile(sortedNumbers: number[], p: number): number {
+  if (sortedNumbers.length === 0) return 0;
+  const idx = Math.min(
+    sortedNumbers.length - 1,
+    Math.max(0, Math.ceil((p / 100) * sortedNumbers.length) - 1)
+  );
+  return sortedNumbers[idx];
+}
+
+export function getAnalyticsOverview(range: AnalyticsRange = "7d") {
+  const db = getDb();
+  const sinceIso = getRangeSinceIso(range);
+
+  const eventRows = (
+    sinceIso
+      ? db
+          .prepare(
+            `SELECT session_id, visitor_id, event_type, mode, card_id, created_at
+             FROM learning_events
+             WHERE created_at >= ?
+             ORDER BY created_at ASC`
+          )
+          .all(sinceIso)
+      : db
+          .prepare(
+            `SELECT session_id, visitor_id, event_type, mode, card_id, created_at
+             FROM learning_events
+             ORDER BY created_at ASC`
+          )
+          .all()
+  ) as Array<{
+    session_id: string;
+    visitor_id: string;
+    event_type: string;
+    mode: string;
+    card_id: string | null;
+    created_at: string;
+  }>;
+
+  const aiRows = (
+    sinceIso
+      ? db
+          .prepare(
+            `SELECT endpoint, model_used, cache_hit, status, http_status, latency_ms,
+                    prompt_tokens, output_tokens, total_tokens, created_at
+             FROM ai_request_logs
+             WHERE created_at >= ?
+             ORDER BY created_at ASC`
+          )
+          .all(sinceIso)
+      : db
+          .prepare(
+            `SELECT endpoint, model_used, cache_hit, status, http_status, latency_ms,
+                    prompt_tokens, output_tokens, total_tokens, created_at
+             FROM ai_request_logs
+             ORDER BY created_at ASC`
+          )
+          .all()
+  ) as Array<{
+    endpoint: string;
+    model_used: string;
+    cache_hit: number;
+    status: string;
+    http_status: number;
+    latency_ms: number;
+    prompt_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    created_at: string;
+  }>;
+
+  // --- Learning Funnel Aggregation ---
+  const uniqueVisitors = new Set<string>();
+  const startedSessions = new Set<string>();
+  const completedSessions = new Set<string>();
+  const batchCompletedSessions = new Set<string>();
+
+  const promptExposureKeys = new Set<string>();
+  const promptSubmittedKeys = new Set<string>();
+
+  let totalCardsShown = 0;
+  let totalCardsCompleted = 0;
+  let totalSentencePromptShown = 0;
+  let totalSentenceSubmitted = 0;
+  let singleLiteSubmitted = 0;
+  let comboSubmitted = 0;
+  let cardsAdded = 0;
+
+  const modeStatsMap: Record<
+    "lite" | "flashcard" | "combo",
+    {
+      startedSessions: Set<string>;
+      completedSessions: Set<string>;
+      cardsShown: number;
+      cardsCompleted: number;
+      submissions: number;
+    }
+  > = {
+    lite: {
+      startedSessions: new Set(),
+      completedSessions: new Set(),
+      cardsShown: 0,
+      cardsCompleted: 0,
+      submissions: 0,
+    },
+    flashcard: {
+      startedSessions: new Set(),
+      completedSessions: new Set(),
+      cardsShown: 0,
+      cardsCompleted: 0,
+      submissions: 0,
+    },
+    combo: {
+      startedSessions: new Set(),
+      completedSessions: new Set(),
+      cardsShown: 0,
+      cardsCompleted: 0,
+      submissions: 0,
+    },
+  };
+
+  const dailyMap = new Map<
+    string,
+    {
+      date: string;
+      aiRequests: number;
+      aiErrors: number;
+      totalTokens: number;
+      reviewStarted: number;
+      reviewCompleted: number;
+      sentenceSubmitted: number;
+    }
+  >();
+
+  const ensureDay = (iso: string) => {
+    const day = iso.slice(0, 10);
+    let item = dailyMap.get(day);
+    if (!item) {
+      item = {
+        date: day,
+        aiRequests: 0,
+        aiErrors: 0,
+        totalTokens: 0,
+        reviewStarted: 0,
+        reviewCompleted: 0,
+        sentenceSubmitted: 0,
+      };
+      dailyMap.set(day, item);
+    }
+    return item;
+  };
+
+  for (const ev of eventRows) {
+    uniqueVisitors.add(ev.visitor_id);
+    const day = ensureDay(ev.created_at);
+    const modeKey =
+      ev.mode === "lite" || ev.mode === "flashcard" || ev.mode === "combo"
+        ? ev.mode
+        : null;
+
+    if (ev.event_type === "review_session_started") {
+      startedSessions.add(ev.session_id);
+      day.reviewStarted += 1;
+      if (modeKey) modeStatsMap[modeKey].startedSessions.add(ev.session_id);
+    } else if (ev.event_type === "review_card_shown") {
+      startedSessions.add(ev.session_id);
+      totalCardsShown += 1;
+      if (modeKey) {
+        modeStatsMap[modeKey].startedSessions.add(ev.session_id);
+        modeStatsMap[modeKey].cardsShown += 1;
+      }
+    } else if (ev.event_type === "review_card_completed") {
+      startedSessions.add(ev.session_id);
+      completedSessions.add(ev.session_id);
+      totalCardsCompleted += 1;
+      day.reviewCompleted += 1;
+      if (modeKey) {
+        modeStatsMap[modeKey].startedSessions.add(ev.session_id);
+        modeStatsMap[modeKey].completedSessions.add(ev.session_id);
+        modeStatsMap[modeKey].cardsCompleted += 1;
+      }
+    } else if (ev.event_type === "review_batch_completed") {
+      startedSessions.add(ev.session_id);
+      completedSessions.add(ev.session_id);
+      batchCompletedSessions.add(ev.session_id);
+      if (modeKey) {
+        modeStatsMap[modeKey].startedSessions.add(ev.session_id);
+        modeStatsMap[modeKey].completedSessions.add(ev.session_id);
+      }
+    } else if (
+      ev.event_type === "sentence_prompt_shown" ||
+      ev.event_type === "combo_prompt_shown"
+    ) {
+      totalSentencePromptShown += 1;
+      const key = `${ev.session_id}::${ev.card_id || "default"}`;
+      promptExposureKeys.add(key);
+      if (modeKey) {
+        modeStatsMap[modeKey].startedSessions.add(ev.session_id);
+        if (ev.event_type === "combo_prompt_shown") {
+          modeStatsMap[modeKey].cardsShown += 1;
+        }
+      }
+    } else if (
+      ev.event_type === "sentence_submitted" ||
+      ev.event_type === "combo_submitted"
+    ) {
+      totalSentenceSubmitted += 1;
+      day.sentenceSubmitted += 1;
+      const key = `${ev.session_id}::${ev.card_id || "default"}`;
+      promptExposureKeys.add(key);
+      promptSubmittedKeys.add(key);
+      if (ev.event_type === "sentence_submitted") {
+        singleLiteSubmitted += 1;
+      } else {
+        comboSubmitted += 1;
+      }
+      if (modeKey) {
+        modeStatsMap[modeKey].submissions += 1;
+      }
+    } else if (ev.event_type === "card_added") {
+      cardsAdded += 1;
+    }
+  }
+
+  const reviewSessionsStarted = startedSessions.size;
+  const reviewSessionsCompleted = completedSessions.size;
+  const reviewCompletionRate =
+    reviewSessionsStarted > 0
+      ? Number(((reviewSessionsCompleted / reviewSessionsStarted) * 100).toFixed(1))
+      : null;
+
+  const uniquePromptsExposed = promptExposureKeys.size;
+  const uniquePromptsSubmitted = promptSubmittedKeys.size;
+  const sentenceSubmissionRate =
+    uniquePromptsExposed > 0
+      ? Number(((uniquePromptsSubmitted / uniquePromptsExposed) * 100).toFixed(1))
+      : null;
+
+  // --- AI Requests Aggregation ---
+  let totalAiRequests = 0;
+  let successAiRequests = 0;
+  let errorAiRequests = 0;
+  let cacheHitRequests = 0;
+  let latencySum = 0;
+  let uncachedLatencySum = 0;
+  let uncachedCount = 0;
+  let totalPromptTokens = 0;
+  let totalOutputTokens = 0;
+  let totalTokens = 0;
+  const allLatencies: number[] = [];
+  const uncachedLatencies: number[] = [];
+
+  const endpointMap = new Map<
+    string,
+    {
+      endpoint: string;
+      totalRequests: number;
+      successCount: number;
+      errorCount: number;
+      cacheHits: number;
+      latencySum: number;
+      latencies: number[];
+      promptTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+    }
+  >();
+
+  for (const row of aiRows) {
+    totalAiRequests += 1;
+    const isSuccess = row.status === "success";
+    const isCache = row.cache_hit === 1;
+    if (isSuccess) successAiRequests += 1;
+    else errorAiRequests += 1;
+    if (isCache) cacheHitRequests += 1;
+
+    latencySum += row.latency_ms;
+    allLatencies.push(row.latency_ms);
+    if (!isCache) {
+      uncachedCount += 1;
+      uncachedLatencySum += row.latency_ms;
+      uncachedLatencies.push(row.latency_ms);
+    }
+
+    totalPromptTokens += row.prompt_tokens;
+    totalOutputTokens += row.output_tokens;
+    totalTokens += row.total_tokens;
+
+    const day = ensureDay(row.created_at);
+    day.aiRequests += 1;
+    if (!isSuccess) day.aiErrors += 1;
+    day.totalTokens += row.total_tokens;
+
+    let ep = endpointMap.get(row.endpoint);
+    if (!ep) {
+      ep = {
+        endpoint: row.endpoint,
+        totalRequests: 0,
+        successCount: 0,
+        errorCount: 0,
+        cacheHits: 0,
+        latencySum: 0,
+        latencies: [],
+        promptTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+      };
+      endpointMap.set(row.endpoint, ep);
+    }
+    ep.totalRequests += 1;
+    if (isSuccess) ep.successCount += 1;
+    else ep.errorCount += 1;
+    if (isCache) ep.cacheHits += 1;
+    ep.latencySum += row.latency_ms;
+    ep.latencies.push(row.latency_ms);
+    ep.promptTokens += row.prompt_tokens;
+    ep.outputTokens += row.output_tokens;
+    ep.totalTokens += row.total_tokens;
+  }
+
+  allLatencies.sort((a, b) => a - b);
+  uncachedLatencies.sort((a, b) => a - b);
+
+  const aiSuccessRate =
+    totalAiRequests > 0
+      ? Number(((successAiRequests / totalAiRequests) * 100).toFixed(1))
+      : null;
+  const cacheHitRate =
+    totalAiRequests > 0
+      ? Number(((cacheHitRequests / totalAiRequests) * 100).toFixed(1))
+      : null;
+
+  const endpoints = Array.from(endpointMap.values())
+    .map((ep) => {
+      ep.latencies.sort((a, b) => a - b);
+      return {
+        endpoint: ep.endpoint,
+        totalRequests: ep.totalRequests,
+        successCount: ep.successCount,
+        errorCount: ep.errorCount,
+        successRate:
+          ep.totalRequests > 0
+            ? Number(((ep.successCount / ep.totalRequests) * 100).toFixed(1))
+            : 0,
+        cacheHits: ep.cacheHits,
+        cacheHitRate:
+          ep.totalRequests > 0
+            ? Number(((ep.cacheHits / ep.totalRequests) * 100).toFixed(1))
+            : 0,
+        avgLatencyMs:
+          ep.totalRequests > 0 ? Math.round(ep.latencySum / ep.totalRequests) : 0,
+        p95LatencyMs: calcPercentile(ep.latencies, 95),
+        promptTokens: ep.promptTokens,
+        outputTokens: ep.outputTokens,
+        totalTokens: ep.totalTokens,
+      };
+    })
+    .sort((a, b) => b.totalRequests - a.totalRequests);
+
+  const modeBreakdown = (["lite", "flashcard", "combo"] as const).map((mode) => {
+    const stat = modeStatsMap[mode];
+    const started = stat.startedSessions.size;
+    const completed = stat.completedSessions.size;
+    return {
+      mode,
+      startedSessions: started,
+      completedSessions: completed,
+      completionRate: started > 0 ? Number(((completed / started) * 100).toFixed(1)) : null,
+      cardsShown: stat.cardsShown,
+      cardsCompleted: stat.cardsCompleted,
+      submissions: stat.submissions,
+    };
+  });
+
+  const dailyTrend = Array.from(dailyMap.values())
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .slice(-14);
+
+  return {
+    range,
+    generatedAt: new Date().toISOString(),
+    learning: {
+      uniqueVisitors: uniqueVisitors.size,
+      reviewSessionsStarted,
+      reviewSessionsCompleted,
+      batchCompletedSessions: batchCompletedSessions.size,
+      reviewCompletionRate,
+      totalCardsShown,
+      totalCardsCompleted,
+      uniquePromptsExposed,
+      uniquePromptsSubmitted,
+      totalSentencePromptShown,
+      totalSentenceSubmitted,
+      sentenceSubmissionRate,
+      singleLiteSubmitted,
+      comboSubmitted,
+      cardsAdded,
+      modeBreakdown,
+    },
+    ai: {
+      totalRequests: totalAiRequests,
+      successCount: successAiRequests,
+      errorCount: errorAiRequests,
+      successRate: aiSuccessRate,
+      cacheHits: cacheHitRequests,
+      cacheHitRate,
+      avgLatencyMs: totalAiRequests > 0 ? Math.round(latencySum / totalAiRequests) : 0,
+      avgUncachedLatencyMs:
+        uncachedCount > 0 ? Math.round(uncachedLatencySum / uncachedCount) : 0,
+      p95LatencyMs: calcPercentile(allLatencies, 95),
+      p95UncachedLatencyMs: calcPercentile(uncachedLatencies, 95),
+      totalPromptTokens,
+      totalOutputTokens,
+      totalTokens,
+      avgTokensPerUncachedReq:
+        uncachedCount > 0 ? Math.round(totalTokens / uncachedCount) : 0,
+      endpoints,
+    },
+    dailyTrend,
+  };
+}
+
+export function getAiRequestLogs(options: {
+  range?: AnalyticsRange;
+  endpoint?: string;
+  status?: "all" | "success" | "error";
+  cacheFilter?: "all" | "live" | "cache";
+  limit?: number;
+}) {
+  const db = getDb();
+  const conditions: string[] = [];
+  const params: Array<string | number> = [];
+
+  const sinceIso = getRangeSinceIso(options.range || "7d");
+  if (sinceIso) {
+    conditions.push("created_at >= ?");
+    params.push(sinceIso);
+  }
+  if (options.endpoint && options.endpoint !== "all") {
+    conditions.push("endpoint = ?");
+    params.push(options.endpoint);
+  }
+  if (options.status === "success" || options.status === "error") {
+    conditions.push("status = ?");
+    params.push(options.status);
+  }
+  if (options.cacheFilter === "live") {
+    conditions.push("cache_hit = 0");
+  } else if (options.cacheFilter === "cache") {
+    conditions.push("cache_hit = 1");
+  }
+
+  const limit = Math.min(200, Math.max(1, Number(options.limit) || 100));
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+  const rows = db
+    .prepare(
+      `SELECT id, endpoint, model_used, cache_hit, status, http_status, latency_ms,
+              prompt_tokens, output_tokens, total_tokens, error_message, visitor_id, created_at
+       FROM ai_request_logs
+       ${whereClause}
+       ORDER BY id DESC
+       LIMIT ?`
+    )
+    .all(...params, limit) as Array<{
+    id: number;
+    endpoint: string;
+    model_used: string;
+    cache_hit: number;
+    status: string;
+    http_status: number;
+    latency_ms: number;
+    prompt_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    error_message: string | null;
+    visitor_id: string | null;
+    created_at: string;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    endpoint: r.endpoint,
+    modelUsed: r.model_used,
+    cacheHit: r.cache_hit === 1,
+    status: r.status as "success" | "error",
+    httpStatus: r.http_status,
+    latencyMs: r.latency_ms,
+    promptTokens: r.prompt_tokens,
+    outputTokens: r.output_tokens,
+    totalTokens: r.total_tokens,
+    errorMessage: r.error_message,
+    visitorId: r.visitor_id,
+    createdAt: r.created_at,
+  }));
+}
