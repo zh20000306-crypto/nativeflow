@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Mic, Square, Play, RotateCcw, Volume2, Sparkles, CheckCircle2 } from 'lucide-react';
-import { speakEnglish } from '../utils/audio';
+import { prefetchEnglishAudio, speakEnglish } from '../utils/audio';
 
 interface VlogShadowingRecorderProps {
   sentenceEn: string;
@@ -31,6 +31,9 @@ export const VlogShadowingRecorder: React.FC<VlogShadowingRecorderProps> = ({
     setRecordedAudioUrl(null);
     setShadowScore(null);
     setRecordingSeconds(0);
+    if (sentenceEn) {
+      prefetchEnglishAudio(sentenceEn, 'us', 'high');
+    }
   }, [sentenceEn]);
 
   const startRecording = async () => {

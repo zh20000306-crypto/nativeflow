@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   X,
   Sparkles,
@@ -15,7 +15,8 @@ import {
   BookOpen,
 } from 'lucide-react';
 import { ExpressionCard, SentenceEvaluationResult, UserSentenceRecord } from '../types/card';
-import { speakEnglish } from '../utils/audio';
+import { prefetchCardAudio, prefetchEnglishAudio, speakEnglish } from '../utils/audio';
+import { isQuotaLimitError, postJson } from '../utils/api';
 
 interface SentencePracticeModalProps {
   card: ExpressionCard;
@@ -42,6 +43,33 @@ export const SentencePracticeModal: React.FC<SentencePracticeModalProps> = ({
   const [historyIdx, setHistoryIdx] = useState(0);
   const [activeTab, setActiveTab] = useState<'write' | 'history'>('write');
 
+  // Silently pre-warm card expression & examples when modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+    prefetchCardAudio(card, { priority: 'high' });
+  }, [isOpen, card.id, card.expression]);
+
+  // Pre-warm evaluated sentence & native polish immediately on AI response
+  useEffect(() => {
+    if (!isOpen || !evaluation) return;
+    if (evaluation.nativeAlternative) {
+      prefetchEnglishAudio(evaluation.nativeAlternative, 'us', 'high');
+    }
+    if (userSentence.trim()) {
+      prefetchEnglishAudio(userSentence.trim(), 'us', 'normal');
+    }
+  }, [isOpen, evaluation?.nativeAlternative, userSentence]);
+
+  // Pre-warm current & next historical sentence audio when browsing history
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'history' || historySentences.length === 0) return;
+    const targets = [historySentences[historyIdx], historySentences[historyIdx + 1]].filter(Boolean);
+    for (const item of targets) {
+      if (item.sentence) prefetchEnglishAudio(item.sentence, 'us', 'high');
+      if (item.nativeAlternative) prefetchEnglishAudio(item.nativeAlternative, 'us', 'high');
+    }
+  }, [isOpen, activeTab, historyIdx, historySentences]);
+
   if (!isOpen) return null;
 
   const handleInsertPhrase = (phrase: string) => {
@@ -59,54 +87,18 @@ export const SentencePracticeModal: React.FC<SentencePracticeModalProps> = ({
     setErrorMsg(null);
 
     try {
-      const res = await fetch('/api/evaluate-sentence', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          expression: card.expression,
-          userSentence: userSentence.trim(),
-        }),
+      const data = await postJson<SentenceEvaluationResult>('/api/evaluate-sentence', {
+        expression: card.expression,
+        userSentence: userSentence.trim(),
       });
 
-      const responseText = await res.text();
-      let data: any = null;
-      try {
-        data = JSON.parse(responseText);
-      } catch {
-        throw new Error('AI 服务响应超时，系统已自动优化通道，请点击立即重试');
-      }
-
-      if (!res.ok) {
-        let rawErr = data?.error || '批改服务暂时不可用，请稍后重试';
-        if (typeof rawErr === 'object') {
-          rawErr = rawErr?.message || JSON.stringify(rawErr);
-        }
-        if (
-          rawErr &&
-          (rawErr.includes('503') ||
-            rawErr.includes('high demand') ||
-            rawErr.includes('UNAVAILABLE') ||
-            rawErr.includes('overloaded') ||
-            rawErr.includes('timed out'))
-        ) {
-          throw new Error('AI 模型当前高峰繁忙，请点击右侧按钮立即重试');
-        }
-        throw new Error(rawErr);
-      }
-
-      setEvaluation(data as SentenceEvaluationResult);
+      setEvaluation(data);
       setHasSaved(false);
     } catch (err: any) {
-      console.error(err);
-      let message = err.message || '批改失败，请重试';
-      if (
-        message.includes('Unexpected token') ||
-        message.includes('<!doctype') ||
-        message.includes('is not valid JSON')
-      ) {
-        message = 'AI 节点响应超时，已切换备用通道，请点击右侧按钮重试';
+      if (!isQuotaLimitError(err)) {
+        console.warn('Sentence modal evaluate failed:', err?.message || err);
       }
-      setErrorMsg(message);
+      setErrorMsg(err?.message || '批改失败，请重试');
     } finally {
       setIsSubmitting(false);
     }

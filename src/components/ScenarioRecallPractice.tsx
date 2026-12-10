@@ -20,8 +20,8 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { ExpressionCard, ExampleSentence, ReviewGrade, SentenceEvaluationResult, UserSentenceRecord } from '../types/card';
-import { speakEnglish, stopSpeaking } from '../utils/audio';
-import { postJson } from '../utils/api';
+import { prefetchCardAudio, prefetchEnglishAudio, speakEnglish, stopSpeaking } from '../utils/audio';
+import { isQuotaLimitError, postJson } from '../utils/api';
 import { calculateNextReview, updateCardWithReview } from '../utils/srs';
 
 interface ScenarioRecallPracticeProps {
@@ -79,6 +79,17 @@ export const ScenarioRecallPractice: React.FC<ScenarioRecallPracticeProps> = ({
     setSurrendered(false);
     setExampleIndex(0);
   }, [card.id]);
+
+  // Silently pre-warm active card expression & example sentences
+  useEffect(() => {
+    prefetchCardAudio(card, { priority: 'high' });
+  }, [card.id, card.expression, card.examples]);
+
+  useEffect(() => {
+    if (evaluation?.nativeAlternative) {
+      prefetchEnglishAudio(evaluation.nativeAlternative, 'us', 'high');
+    }
+  }, [evaluation?.nativeAlternative]);
 
   // Speech Recognition setup (Web Speech API)
   const recognitionRef = useRef<any>(null);
@@ -179,7 +190,9 @@ export const ScenarioRecallPractice: React.FC<ScenarioRecallPracticeProps> = ({
       });
       setEvaluation(data);
     } catch (err: any) {
-      console.error('Evaluate sentence error:', err);
+      if (!isQuotaLimitError(err)) {
+        console.warn('Evaluate sentence request failed:', err?.message || err);
+      }
       setEvalError(err?.message || '评估网络连接超时，请点击重新提交');
     } finally {
       setIsEvaluating(false);

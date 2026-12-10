@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import { getDb } from "./telemetryDb.ts";
 
-export const GUEST_TRIAL_LIMIT = 2;
-export const USER_DAILY_AI_LIMIT = 5;
+export const GUEST_TRIAL_LIMIT = 3;
+export const USER_DAILY_AI_LIMIT = 10;
 export const DEFAULT_SEED_INVITE_CODE = "NATIVEFLOW-BETA";
 
 export interface ServerUserProfile {
@@ -126,6 +126,18 @@ export function ensureMvpTables() {
       updated_at TEXT NOT NULL,
       PRIMARY KEY (subject_key, usage_date)
     );
+
+    CREATE TABLE IF NOT EXISTS word_lookup_cache (
+      cache_key TEXT PRIMARY KEY,
+      word_key TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      hit_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_word_lookup_word_key
+      ON word_lookup_cache(word_key);
   `);
 
   // Seed one default closed-beta invite code ONLY if invite_codes table is empty
@@ -585,7 +597,7 @@ export function getQuotaStatus(params: {
     used,
     limit: GUEST_TRIAL_LIMIT,
     remaining: Math.max(0, GUEST_TRIAL_LIMIT - used),
-    resetLabel: "游客免费完整体验上限 2 次",
+    resetLabel: `游客免费完整体验上限 ${GUEST_TRIAL_LIMIT} 次`,
   };
 }
 
@@ -603,7 +615,7 @@ export function checkCanConsumeAiQuota(params: {
     return {
       allowed: false,
       code: "GUEST_TRIAL_EXCEEDED",
-      error: "您已完成 2 次游客完整 AI 体验！凭内测邀请码注册登录后，即可解锁每日 5 次免费 AI 额度并自动同步您刚才练习的数据。",
+      error: `您已完成 ${GUEST_TRIAL_LIMIT} 次游客完整 AI 体验！凭内测邀请码注册登录后，即可解锁每日 ${USER_DAILY_AI_LIMIT} 次免费 AI 额度并自动同步您刚才练习的数据。`,
       quota,
     };
   }
@@ -778,7 +790,7 @@ export function upsertUserCard(userId: string, card: any): void {
   const todayStr = nowIso.slice(0, 10);
   const { userSentences, ...cardWithoutSentences } = card;
   if (Array.isArray(cardWithoutSentences.examples)) {
-    cardWithoutSentences.examples = cardWithoutSentences.examples.slice(0, 2);
+    cardWithoutSentences.examples = cardWithoutSentences.examples.slice(0, 24);
   }
 
   db.prepare(
@@ -1131,4 +1143,40 @@ export function updateInviteCode(
     cleanCode
   );
   return true;
+}
+
+// ============================================================================
+// Persistent Cross-User Word Lookup Cache (Instant <1ms repeated lookups)
+// ============================================================================
+
+export function getCachedWordLookup(cacheKey: string): any | null {
+  try {
+    const db = ensureMvpTables();
+    const row = db
+      .prepare("SELECT payload_json FROM word_lookup_cache WHERE cache_key = ?")
+      .get(cacheKey) as { payload_json?: string } | undefined;
+    if (!row?.payload_json) return null;
+    db.prepare(
+      "UPDATE word_lookup_cache SET hit_count = hit_count + 1, updated_at = ? WHERE cache_key = ?"
+    ).run(new Date().toISOString(), cacheKey);
+    return JSON.parse(row.payload_json);
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedWordLookup(cacheKey: string, wordKey: string, payload: any): void {
+  try {
+    const db = ensureMvpTables();
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO word_lookup_cache (cache_key, word_key, payload_json, hit_count, created_at, updated_at)
+       VALUES (?, ?, ?, 0, ?, ?)
+       ON CONFLICT(cache_key) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`
+    ).run(cacheKey, wordKey.toLowerCase(), JSON.stringify(payload), nowIso, nowIso);
+  } catch {
+    // non-fatal cache write failure
+  }
 }

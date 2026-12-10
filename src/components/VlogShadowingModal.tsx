@@ -17,7 +17,7 @@ import {
   Award,
 } from 'lucide-react';
 import { VlogClip, VlogTranscriptLine } from '../types/card';
-import { speakEnglish } from '../utils/audio';
+import { prefetchEnglishAudio, speakEnglish } from '../utils/audio';
 
 interface VlogShadowingModalProps {
   isOpen: boolean;
@@ -83,6 +83,17 @@ export const VlogShadowingModal: React.FC<VlogShadowingModalProps> = ({
     setAudioFeedback(null);
     setRecordingSeconds(0);
   }, [currentLineIndex, line?.id]);
+
+  // Silently pre-warm current and adjacent shadowing sentences so playback & speed switch feel instant
+  useEffect(() => {
+    if (!isOpen) return;
+    const cur = clip.transcript[currentLineIndex];
+    const next = clip.transcript[currentLineIndex + 1];
+    const prev = clip.transcript[currentLineIndex - 1];
+    if (cur?.textEn) prefetchEnglishAudio(cur.textEn, 'us', 'high');
+    if (next?.textEn) prefetchEnglishAudio(next.textEn, 'us', 'normal');
+    if (prev?.textEn) prefetchEnglishAudio(prev.textEn, 'us', 'normal');
+  }, [isOpen, clip.id, currentLineIndex]);
 
   // Clean up on unmount or close
   useEffect(() => {

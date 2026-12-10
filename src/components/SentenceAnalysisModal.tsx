@@ -14,7 +14,7 @@ import {
   HelpCircle,
 } from 'lucide-react';
 import { SentenceAnalysisResult, WordTokenAnalysis } from '../types/card';
-import { speakEnglish } from '../utils/audio';
+import { prefetchEnglishAudio, speakEnglish } from '../utils/audio';
 import { tokenizeSentenceInstant } from '../utils/sentenceTokenizer';
 
 interface SentenceAnalysisModalProps {
@@ -101,6 +101,17 @@ export const SentenceAnalysisModal: React.FC<SentenceAnalysisModalProps> = ({
       isMounted = false;
     };
   }, [isOpen, sentence, expression, translation]);
+
+  // Silently pre-warm sentence & key phrases in the active accent
+  useEffect(() => {
+    if (!isOpen || !sentence.trim()) return;
+    prefetchEnglishAudio(sentence, accent, 'high');
+    if (analysis?.keyPhrases?.length) {
+      for (const kp of analysis.keyPhrases.slice(0, 4)) {
+        if (kp?.phrase) prefetchEnglishAudio(kp.phrase, accent, 'normal');
+      }
+    }
+  }, [isOpen, sentence, accent, analysis?.keyPhrases]);
 
   // Handle escape key
   useEffect(() => {

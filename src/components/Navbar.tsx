@@ -9,6 +9,7 @@ import {
 import { ExpressionCard } from '../types/card';
 import { QuotaStatus, UserAccount } from '../types/user';
 import { getDueCards } from '../utils/srs';
+import { ReviewGoals } from '../utils/reviewSettings';
 import { UserProfileMenu } from './UserProfileMenu';
 
 interface NavbarProps {
@@ -18,6 +19,8 @@ interface NavbarProps {
   streak: number;
   user: UserAccount | null;
   quota: QuotaStatus | null;
+  reviewGoals: ReviewGoals;
+  onUpdateReviewGoals: (nextGoals: ReviewGoals) => void;
   onOpenAuth: (mode?: 'login' | 'register') => void;
   onUserUpdated: (user: UserAccount) => void;
   onLogout: () => void;
@@ -31,6 +34,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   streak,
   user,
   quota,
+  reviewGoals,
+  onUpdateReviewGoals,
   onOpenAuth,
   onUserUpdated,
   onLogout,
@@ -138,6 +143,8 @@ export const Navbar: React.FC<NavbarProps> = ({
             quota={quota}
             cards={cards}
             streak={streak}
+            reviewGoals={reviewGoals}
+            onUpdateReviewGoals={onUpdateReviewGoals}
             onOpenAuth={onOpenAuth}
             onUserUpdated={onUserUpdated}
             onLogout={onLogout}

@@ -1,7 +1,10 @@
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import express, { NextFunction, Request, Response } from "express";
+import crypto from "crypto";
+import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
+import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import {
   ALLOWED_EVENT_TYPES,
   ALLOWED_MODES,
@@ -31,6 +34,7 @@ import {
   deleteUserCard,
   ensureMvpTables,
   getAdminBetaOverview,
+  getCachedWordLookup,
   getGlobalCachedExpression,
   getQuotaStatus,
   getUserById,
@@ -40,6 +44,7 @@ import {
   recordUserStudyCheckIn,
   registerBetaUser,
   revokeUserSessionToken,
+  saveCachedWordLookup,
   saveGlobalCachedExpression,
   syncLocalCardsToUser,
   updateBetaUserProfile,
@@ -48,13 +53,18 @@ import {
   upsertUserCard,
   verifyUserSessionToken,
 } from "./src/server/mvpDb.ts";
+import {
+  buildExportWorkbookBuffer,
+  buildTemplateWorkbookBuffer,
+  parseImportedSpreadsheet,
+} from "./src/server/excelService.ts";
 
 dotenv.config();
 
 ensureMvpTables();
 
 const app = express();
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "8mb" }));
 
 const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY || "";
 if (!apiKey) {
@@ -75,15 +85,16 @@ const analysisCache = new Map<string, any>();
 const evaluationCache = new Map<string, any>();
 const sentenceWordsCache = new Map<string, any>();
 const wordLookupCache = new Map<string, any>();
+const scenariosCache = new Map<string, { text: string; keywords: string[]; starter?: string }[]>();
 const ttsCache = new Map<string, string>();
 
-// Candidate models prioritizing currently available & low-latency models
+// Candidate models prioritizing lowest latency (~1-2s) for interactive learning endpoints
 const CANDIDATE_MODELS = [
-  "gemini-3.1-flash-lite",
+  "gemini-3.5-flash-lite",
   "gemini-4-hydrogen",
 ];
 
-// Helper with 12s timeout per model so total worst-case stays under gateway timeout
+// Helper with per-model timeout so fallback stays fast and reliable
 function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMsg: string): Promise<T> {
   let timer: NodeJS.Timeout;
   const timeout = new Promise<never>((_, reject) => {
@@ -278,20 +289,21 @@ async function generateContentWithRetryAndFallback(params: {
       if (model === "gemini-4-hydrogen" && !modelConfig.thinkingConfig) {
         modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       }
+      const timeoutMs = model === "gemini-3.5-flash-lite" ? 15000 : 25000;
       const response = await withTimeout(
         ai.models.generateContent({
           model,
           contents: params.contents,
           config: modelConfig,
         }),
-        12000,
-        `Model ${model} timed out after 12s`
+        timeoutMs,
+        `Model ${model} timed out after ${Math.round(timeoutMs / 1000)}s`
       );
       return { response, modelUsed: model };
     } catch (err: any) {
       lastError = err;
       const errMsg = err?.message || String(err);
-      console.warn(`Model ${model} failed: ${errMsg}. Trying next candidate model...`);
+      console.info(`Candidate model ${model} skipped (${errMsg}); falling back...`);
     }
   }
 
@@ -345,9 +357,14 @@ app.post("/api/analyze-expression", async (req: Request, res: Response) => {
 
     const userId = getOptionalUserId(req);
     const ip = req.ip || "unknown";
-    const promptVersion = "v9_2examples";
-    const globalKey = `${expression.toLowerCase().trim()}:::${(contextHint || "").toLowerCase().trim()}`;
-    const cacheKey = `${promptVersion}_${expression.toLowerCase().trim()}_${(contextHint || "").toLowerCase().trim()}`;
+    const promptVersion = "v10_zh_highlight";
+    const normalizedExpr = expression.toLowerCase().trim().replace(/\s+/g, " ");
+    const normalizedHint = (typeof contextHint === "string" ? contextHint : "")
+      .toLowerCase()
+      .trim()
+      .replace(/\s+/g, " ");
+    const globalKey = `${normalizedExpr}:::${normalizedHint}`;
+    const cacheKey = `${promptVersion}_${normalizedExpr}_${normalizedHint}`;
 
     if (analysisCache.has(cacheKey)) {
       const cached = analysisCache.get(cacheKey);
@@ -369,7 +386,11 @@ app.post("/api/analyze-expression", async (req: Request, res: Response) => {
           latencyMs: Date.now() - startTime,
           visitorId,
         });
-        return res.json({ ...cached, _quota: getQuotaStatus({ userId, visitorId, ip }) });
+        return res.json({
+          ...cached,
+          _cacheHit: true,
+          _quota: getQuotaStatus({ userId, visitorId, ip }),
+        });
       }
     }
 
@@ -391,7 +412,11 @@ app.post("/api/analyze-expression", async (req: Request, res: Response) => {
         latencyMs: Date.now() - startTime,
         visitorId,
       });
-      return res.json({ ...globalCached, _quota: getQuotaStatus({ userId, visitorId, ip }) });
+      return res.json({
+        ...globalCached,
+        _cacheHit: true,
+        _quota: getQuotaStatus({ userId, visitorId, ip }),
+      });
     }
 
     const quotaGate = enforceAiQuotaOrRespond(req, res);
@@ -418,6 +443,7 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
   * "scenarioDescription": 1 concise sentence in Chinese explaining when/why native speakers use it in this everyday life situation (e.g. "周末在家大扫除或逛街走累了，轻松提议今天就先到这儿去休息时")
   * "en": an authentic, natural, spoken/conversational English sentence demonstrating natural usage in that exact everyday life scenario
   * "zh": accurate, natural Chinese translation
+  * "zhHighlight": the exact contiguous Chinese substring copied verbatim from "zh" that corresponds to "${expression}" (e.g. if "zh" is "今天先到这儿吧，点份外卖", "zhHighlight" is "今天先到这儿吧")
 - memoryHook: 1 memorable mnemonic hook or visual origin`;
 
     const { response, modelUsed } = await generateContentWithRetryAndFallback({
@@ -466,9 +492,12 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
         }
         return { en: eg.trim(), zh: '', scene: '真实语境', scenarioDescription: '' };
       }
+      const zhText = eg?.zh || eg?.chinese || eg?.translation || eg?.meaning || '';
+      const rawZhHighlight = typeof eg?.zhHighlight === 'string' ? eg.zhHighlight.trim() : '';
       return {
         en: eg?.en || eg?.sentence || eg?.english || eg?.example || '',
-        zh: eg?.zh || eg?.chinese || eg?.translation || eg?.meaning || '',
+        zh: zhText,
+        zhHighlight: rawZhHighlight && zhText.includes(rawZhHighlight) ? rawZhHighlight : '',
         scene: eg?.scene || eg?.category || eg?.tag || '真实语境',
         scenarioDescription: eg?.scenarioDescription || eg?.description || eg?.context || '',
       };
@@ -502,6 +531,15 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
 
     analysisCache.set(cacheKey, parsed);
     saveGlobalCachedExpression(globalKey, promptVersion, parsed);
+    if (!normalizedHint && typeof parsed.expression === "string") {
+      const canonicalExpr = parsed.expression.toLowerCase().trim().replace(/\s+/g, " ");
+      if (canonicalExpr && canonicalExpr !== normalizedExpr) {
+        const canonicalGlobalKey = `${canonicalExpr}:::`;
+        const canonicalCacheKey = `${promptVersion}_${canonicalExpr}_`;
+        analysisCache.set(canonicalCacheKey, parsed);
+        saveGlobalCachedExpression(canonicalGlobalKey, promptVersion, parsed);
+      }
+    }
     const updatedQuota = consumeAiQuota({
       userId: quotaGate.userId,
       visitorId: quotaGate.visitorId,
@@ -519,7 +557,7 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
       totalTokens: usage.totalTokens,
       visitorId,
     });
-    return res.json({ ...parsed, _quota: updatedQuota });
+    return res.json({ ...parsed, _cacheHit: false, _quota: updatedQuota });
   } catch (error: any) {
     console.error("Error analyzing expression:", error);
     const friendlyError = parseErrorMessage(error);
@@ -537,44 +575,104 @@ Return comprehensive, high-impact native analysis in strictly structured JSON:
   }
 });
 
-// Endpoint: Generate dynamic extra scenarios for an expression
+// Endpoint: Generate vivid everyday-life inspiration scenarios with optional English keyword hints
 app.post("/api/generate-scenarios", async (req: Request, res: Response) => {
   const startTime = Date.now();
   const visitorId = getVisitorId(req);
   try {
-    const { expression } = req.body;
-    if (!expression) {
+    const { expression, chineseMeaning } = req.body || {};
+    if (!expression || typeof expression !== "string" || !expression.trim()) {
       return res.status(400).json({ error: "Missing expression" });
     }
 
-    const quotaGate = enforceAiQuotaOrRespond(req, res);
-    if (!quotaGate.allowed) return;
+    const cleanExpr = expression.trim().slice(0, 120);
+    const cleanMeaning =
+      typeof chineseMeaning === "string" ? chineseMeaning.trim().slice(0, 100) : "";
+    const cacheKey = `v3_hints_${cleanExpr.toLowerCase()}:::${cleanMeaning.toLowerCase()}`;
 
-    const prompt = `Generate 3 fresh, diverse, realistic EVERYDAY LIFE situational practice prompts in Chinese for practicing the English expression "${expression}".
-Each scenario should be 1-2 sentences with an everyday-life category prefix like [朋友聚会], [周末出游], [居家生活], [咖啡闲聊], [美食探店], [购物砍价].
-Return ONLY a valid JSON object:
-{
-  "scenarios": [
-    "[场景名称]：描述具体生活情境与想表达的意图...",
-    "[场景名称]：描述具体生活情境与想表达的意图...",
-    "[场景名称]：描述具体生活情境与想表达的意图..."
-  ]
-}`;
+    if (scenariosCache.has(cacheKey)) {
+      const cached = scenariosCache.get(cacheKey) || [];
+      recordAiRequestLog({
+        endpoint: "generate-scenarios",
+        modelUsed: "memory-cache",
+        cacheHit: true,
+        status: "success",
+        httpStatus: 200,
+        latencyMs: Date.now() - startTime,
+        visitorId,
+      });
+      return res.json({
+        scenarios: cached.map((i) => i.text),
+        items: cached,
+        _cacheHit: true,
+      });
+    }
+
+    // Lightweight cached writing-inspiration aid (quota-exempt, like lookup-word & align-highlight)
+    const prompt = `Generate 4 vivid, concrete, EASY-TO-WRITE EVERYDAY LIFE inspiration items in Chinese to help a learner make up their OWN sentence using the English expression "${cleanExpr}"${cleanMeaning ? ` (meaning: "${cleanMeaning}")` : ""}.
+
+STRICT RULES:
+- Keep every scenario relatable and easy to express with simple everyday vocabulary (avoid obscure jargon or overly complicated plots).
+- For each item return:
+  1. "text": Chinese life-scene prompt in format "[具体生活场景]：1句生动具体的生活画面" (18-40 Chinese characters). NEVER write generic instructions like "请在真实场景中用xxx写一个句子".
+  2. "keywords": 3 short, practical English helper words/phrases for the supporting context of that scene (e.g. ["dream offer", "all day", "couldn't believe it"]). Do NOT repeat "${cleanExpr}" itself as a keyword.
+  3. "starter": 1 very short English sentence starter skeleton using "..." to help the learner get started without giving away a full sentence (e.g. "I just got ... and now I'm ...").
+
+Return strictly JSON matching the schema.`;
 
     const { response, modelUsed } = await generateContentWithRetryAndFallback({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            items: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  text: { type: Type.STRING },
+                  keywords: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  starter: { type: Type.STRING },
+                },
+                required: ["text", "keywords", "starter"],
+              },
+            },
+          },
+          required: ["items"],
+        },
       },
     });
 
     const parsed = JSON.parse(extractJsonText(response.text));
     const usage = extractTokenUsage(response);
-    const updatedQuota = consumeAiQuota({
-      userId: quotaGate.userId,
-      visitorId: quotaGate.visitorId,
-      ip: quotaGate.ip,
-    });
+    const cleanItems = Array.isArray(parsed?.items)
+      ? parsed.items
+          .map((item: any) => ({
+            text: String(item?.text || "").trim(),
+            keywords: Array.isArray(item?.keywords)
+              ? item.keywords
+                  .map((k: any) => String(k || "").trim())
+                  .filter((k: string) => k.length > 0 && k.length <= 40)
+                  .slice(0, 3)
+              : [],
+            starter: String(item?.starter || "").trim().slice(0, 120),
+          }))
+          .filter(
+            (item: any) =>
+              item.text.length >= 10 && !item.text.includes("请在真实场景中用")
+          )
+          .slice(0, 4)
+      : [];
+
+    if (cleanItems.length > 0) {
+      scenariosCache.set(cacheKey, cleanItems);
+    }
+
     recordAiRequestLog({
       endpoint: "generate-scenarios",
       modelUsed,
@@ -587,7 +685,10 @@ Return ONLY a valid JSON object:
       totalTokens: usage.totalTokens,
       visitorId,
     });
-    return res.json({ ...parsed, _quota: updatedQuota });
+    return res.json({
+      scenarios: cleanItems.map((i: any) => i.text),
+      items: cleanItems,
+    });
   } catch (error: any) {
     console.error("Error generating scenarios:", error);
     recordAiRequestLog({
@@ -713,22 +814,39 @@ Provide a structured linguistic and phonetic breakdown in strict JSON:
   }
 });
 
+// In-flight deduplication maps so speculative prefetch + user click share ONE single Gemini call
+const inFlightWordLookup = new Map<string, Promise<{ parsed: any; modelUsed: string; usage: ReturnType<typeof extractTokenUsage> }>>();
+const inFlightAlignHighlight = new Map<string, Promise<string>>();
+// Lightweight bilingual highlight alignment cache (quota-exempt, for existing paraphrased cards)
+const alignHighlightCache = new Map<string, string>();
+
 // Endpoint: Fast dictionary lookup for word selection (Daily English Listening style popover)
 app.post("/api/lookup-word", async (req: Request, res: Response) => {
   const startTime = Date.now();
   const visitorId = getVisitorId(req);
   try {
-    const { word, sentenceContext } = req.body;
+    const { word, sentenceContext, sentenceTranslation } = req.body;
     if (!word || typeof word !== "string") {
       return res.status(400).json({ error: "Missing or invalid word" });
     }
 
-    const cleanWord = word.trim().replace(/^[^a-zA-Z]+|[^a-zA-Z]+$/g, '');
+    const cleanWord = word
+      .trim()
+      .replace(/^[^a-zA-Z]+|[^a-zA-Z]+$/g, "")
+      .replace(/\s+/g, " ")
+      .slice(0, 80);
     if (!cleanWord) {
       return res.status(400).json({ error: "Invalid word" });
     }
 
-    const cacheKey = `${cleanWord.toLowerCase()}:::${(sentenceContext || '').toLowerCase().slice(0, 80)}`;
+    const cleanContext =
+      typeof sentenceContext === "string" ? sentenceContext.trim().slice(0, 240) : "";
+    const cleanTranslation =
+      typeof sentenceTranslation === "string" ? sentenceTranslation.trim().slice(0, 240) : "";
+
+    const cacheKey = `v2:::${cleanWord.toLowerCase()}:::${cleanContext.toLowerCase().slice(0, 80)}:::${cleanTranslation.slice(0, 60)}`;
+
+    // 1. Hot in-memory cache (<1ms)
     if (wordLookupCache.has(cacheKey)) {
       recordAiRequestLog({
         endpoint: "lookup-word",
@@ -742,62 +860,143 @@ app.post("/api/lookup-word", async (req: Request, res: Response) => {
       return res.json(wordLookupCache.get(cacheKey));
     }
 
-    // Lightweight tap-to-lookup dictionary aid: cached and exempt from main 2-trial / 5-daily AI quota
-
-    const prompt = `Act as an authoritative English-Chinese dictionary (like Collins COBUILD, Oxford Advanced, 欧路/每日英语听力词典).
-Look up the word "${cleanWord}"${sentenceContext ? ` within this sentence context: "${sentenceContext}"` : ""}.
-
-Return strictly structured JSON:
-{
-  "word": "${cleanWord}",
-  "lemma": "base/dictionary form (e.g. run for running, child for children)",
-  "phoneticUs": "US IPA phonetic (e.g. /ˈtrʌbəlˌʃuːt/)",
-  "phoneticUk": "UK IPA phonetic (e.g. /ˈtrʌbəlˌʃuːt/)",
-  "partOfSpeech": "e.g. vt. / vi. / n. / adj. / adv. / phr.",
-  "contextualMeaning": "Accurate, concise Chinese translation in the current context",
-  "definitions": [
-    {
-      "pos": "e.g. vt.",
-      "meaning": "common Chinese definition 1",
-      "enDef": "concise English definition if helpful"
-    },
-    {
-      "pos": "e.g. n.",
-      "meaning": "common Chinese definition 2"
+    // 2. Persistent cross-user SQLite cache (<1ms)
+    const persisted = getCachedWordLookup(cacheKey);
+    if (persisted) {
+      wordLookupCache.set(cacheKey, persisted);
+      if (cleanTranslation && typeof persisted.zhHighlight === "string" && persisted.zhHighlight) {
+        alignHighlightCache.set(`${cleanWord.toLowerCase()}:::${cleanTranslation}`, persisted.zhHighlight);
+      }
+      recordAiRequestLog({
+        endpoint: "lookup-word",
+        modelUsed: "sqlite-cache",
+        cacheHit: true,
+        status: "success",
+        httpStatus: 200,
+        latencyMs: Date.now() - startTime,
+        visitorId,
+      });
+      return res.json(persisted);
     }
-  ],
-  "commonPhrases": [
-    { "phrase": "high-frequency collocation 1", "meaning": "Chinese translation" },
-    { "phrase": "high-frequency collocation 2", "meaning": "Chinese translation" }
-  ],
-  "inflections": "e.g. 复数: -s | 过去式: -ed | 现在分词: -ing"
-}`;
 
-    const { response, modelUsed } = await generateContentWithRetryAndFallback({
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-      },
-    });
+    // 3. Coalesce concurrent requests (e.g., speculative prefetch + immediate user tap)
+    let pending = inFlightWordLookup.get(cacheKey);
+    const isCreator = !pending;
 
-    const parsed = JSON.parse(extractJsonText(response.text));
-    const usage = extractTokenUsage(response);
-    if (!parsed.word) parsed.word = cleanWord;
-    if (!parsed.lemma) parsed.lemma = cleanWord;
-    if (!Array.isArray(parsed.definitions)) parsed.definitions = [];
-    if (!Array.isArray(parsed.commonPhrases)) parsed.commonPhrases = [];
+    if (!pending) {
+      const isPhrase = cleanWord.includes(" ");
+      const prompt = `Concise authoritative EN-ZH dictionary lookup for "${cleanWord}"${
+        cleanContext ? ` in sentence: "${cleanContext}"` : ""
+      }${cleanTranslation ? ` (ZH translation: "${cleanTranslation}")` : ""}.
+Keep every field ultra-concise for fast rendering:
+- contextualMeaning: accurate short Chinese meaning in this context (<=12 chars)
+- definitions: 1 to 2 core definitions (short Chinese meaning + brief enDef on the 1st only)
+- commonPhrases: 2 high-frequency collocations with short Chinese meanings
+- inflections: ${isPhrase ? '""' : 'brief key forms if irregular/helpful, else ""'}${
+        cleanTranslation
+          ? `\n- zhHighlight: exact contiguous substring copied VERBATIM from "${cleanTranslation}" matching "${cleanWord}" (1-10 Chinese chars, no punctuation; "" if none)`
+          : '\n- zhHighlight: ""'
+      }`;
 
-    wordLookupCache.set(cacheKey, parsed);
+      pending = (async () => {
+        const { response, modelUsed } = await generateContentWithRetryAndFallback({
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                word: { type: Type.STRING },
+                lemma: { type: Type.STRING },
+                phoneticUs: { type: Type.STRING },
+                phoneticUk: { type: Type.STRING },
+                partOfSpeech: { type: Type.STRING },
+                contextualMeaning: { type: Type.STRING },
+                zhHighlight: { type: Type.STRING },
+                definitions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      pos: { type: Type.STRING },
+                      meaning: { type: Type.STRING },
+                      enDef: { type: Type.STRING },
+                    },
+                    required: ["pos", "meaning"],
+                  },
+                },
+                commonPhrases: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      phrase: { type: Type.STRING },
+                      meaning: { type: Type.STRING },
+                    },
+                    required: ["phrase", "meaning"],
+                  },
+                },
+                inflections: { type: Type.STRING },
+              },
+              required: [
+                "word",
+                "lemma",
+                "phoneticUs",
+                "partOfSpeech",
+                "contextualMeaning",
+                "definitions",
+                "commonPhrases",
+              ],
+            },
+          },
+        });
+
+        const parsed = JSON.parse(extractJsonText(response.text));
+        const usage = extractTokenUsage(response);
+        if (!parsed.word) parsed.word = cleanWord;
+        if (!parsed.lemma) parsed.lemma = cleanWord;
+        if (!Array.isArray(parsed.definitions)) parsed.definitions = [];
+        if (!Array.isArray(parsed.commonPhrases)) parsed.commonPhrases = [];
+
+        const rawZhHighlight =
+          typeof parsed.zhHighlight === "string"
+            ? parsed.zhHighlight
+                .trim()
+                .replace(/^[，。！？、；：“”"' ]+|[，。！？、；：“”"' ]+$/g, "")
+            : "";
+        parsed.zhHighlight =
+          cleanTranslation && rawZhHighlight && cleanTranslation.includes(rawZhHighlight)
+            ? rawZhHighlight
+            : "";
+
+        if (cleanTranslation) {
+          alignHighlightCache.set(
+            `${cleanWord.toLowerCase()}:::${cleanTranslation}`,
+            parsed.zhHighlight
+          );
+        }
+
+        wordLookupCache.set(cacheKey, parsed);
+        saveCachedWordLookup(cacheKey, cleanWord, parsed);
+        return { parsed, modelUsed, usage };
+      })().finally(() => {
+        inFlightWordLookup.delete(cacheKey);
+      });
+
+      inFlightWordLookup.set(cacheKey, pending);
+    }
+
+    const { parsed, modelUsed, usage } = await pending;
     recordAiRequestLog({
       endpoint: "lookup-word",
-      modelUsed,
-      cacheHit: false,
+      modelUsed: isCreator ? modelUsed : "in-flight-coalesced",
+      cacheHit: !isCreator,
       status: "success",
       httpStatus: 200,
       latencyMs: Date.now() - startTime,
-      promptTokens: usage.promptTokens,
-      outputTokens: usage.outputTokens,
-      totalTokens: usage.totalTokens,
+      promptTokens: isCreator ? usage.promptTokens : 0,
+      outputTokens: isCreator ? usage.outputTokens : 0,
+      totalTokens: isCreator ? usage.totalTokens : 0,
       visitorId,
     });
     return res.json(parsed);
@@ -818,102 +1017,298 @@ Return strictly structured JSON:
   }
 });
 
-// Endpoint: High-fidelity natural AI voice generation (gemini-3.8-flash-lite-tts)
+app.post("/api/align-highlight", async (req: Request, res: Response) => {
+  try {
+    const { expression, en, zh } = req.body || {};
+    if (
+      typeof expression !== "string" ||
+      typeof zh !== "string" ||
+      !expression.trim() ||
+      !zh.trim()
+    ) {
+      return res.status(400).json({ error: "Missing expression or zh" });
+    }
+
+    const cleanExpr = expression.trim().slice(0, 100);
+    const cleanEn = typeof en === "string" ? en.trim().slice(0, 300) : "";
+    const cleanZh = zh.trim().slice(0, 300);
+    const cacheKey = `${cleanExpr.toLowerCase()}:::${cleanZh}`;
+
+    if (alignHighlightCache.has(cacheKey)) {
+      return res.json({ zhHighlight: alignHighlightCache.get(cacheKey) || "" });
+    }
+
+    let pending = inFlightAlignHighlight.get(cacheKey);
+    if (!pending) {
+      const prompt = `Extract the EXACT contiguous Chinese substring from "${cleanZh}" matching "${cleanExpr}" in "${cleanEn}".
+Copy verbatim (1-10 chars, no trailing punctuation), or "" if none.`;
+
+      pending = (async () => {
+        const { response } = await generateContentWithRetryAndFallback({
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                zhHighlight: { type: Type.STRING },
+              },
+              required: ["zhHighlight"],
+            },
+          },
+        });
+
+        const parsed = JSON.parse(extractJsonText(response.text));
+        const candidate =
+          typeof parsed?.zhHighlight === "string"
+            ? parsed.zhHighlight
+                .trim()
+                .replace(/^[，。！？、；：“”"' ]+|[，。！？、；：“”"' ]+$/g, "")
+            : "";
+        const valid = candidate && cleanZh.includes(candidate) ? candidate : "";
+        alignHighlightCache.set(cacheKey, valid);
+        return valid;
+      })().finally(() => {
+        inFlightAlignHighlight.delete(cacheKey);
+      });
+
+      inFlightAlignHighlight.set(cacheKey, pending);
+    }
+
+    const valid = await pending;
+    return res.json({ zhHighlight: valid });
+  } catch (err) {
+    console.warn("Align highlight warning:", err);
+    return res.json({ zhHighlight: "" });
+  }
+});
+
+// Persistent disk cache directory for natural TTS audio (MP3)
+const TTS_CACHE_DIR = path.resolve(process.cwd(), "data", "tts-cache");
+try {
+  fs.mkdirSync(TTS_CACHE_DIR, { recursive: true });
+} catch {
+  // ignore if read-only fs; memory cache still works
+}
+
+const inFlightTts = new Map<string, Promise<{ audio: string; provider: string } | null>>();
+
+function saveTtsToCaches(cacheKey: string, diskPath: string, base64Audio: string): void {
+  if (ttsCache.size >= 300) {
+    const oldestKey = ttsCache.keys().next().value;
+    if (oldestKey) ttsCache.delete(oldestKey);
+  }
+  ttsCache.set(cacheKey, base64Audio);
+  try {
+    fs.writeFileSync(diskPath, Buffer.from(base64Audio, "base64"));
+  } catch {
+    // ignore disk write issues
+  }
+}
+
+async function fetchHumanDictionaryAudio(
+  text: string,
+  accent: "us" | "uk"
+): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    // type=1: British English (UK), type=2: American English (US)
+    const voiceType = accent === "uk" ? 1 : 2;
+    const url = `https://dict.youdao.com/dictvoice?audio=${encodeURIComponent(text)}&type=${voiceType}`;
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; NativeFlow/1.0)",
+      },
+    });
+    if (!resp.ok) return null;
+    const contentType = resp.headers.get("content-type") || "";
+    if (!contentType.includes("audio") && !contentType.includes("mpeg")) {
+      return null;
+    }
+    const arrayBuf = await resp.arrayBuffer();
+    if (arrayBuf.byteLength < 1200 || arrayBuf.byteLength > 500_000) {
+      return null;
+    }
+    return Buffer.from(arrayBuf).toString("base64");
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function synthesizeEdgeNeuralTts(
+  text: string,
+  accent: "us" | "uk"
+): Promise<string | null> {
+  const neuralVoice = accent === "uk" ? "en-GB-SoniaNeural" : "en-US-AvaMultilingualNeural";
+  const tts = new MsEdgeTTS();
+  try {
+    const audioBuffer = await withTimeout(
+      (async () => {
+        await tts.setMetadata(neuralVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+        const safeText = text
+          .replace(/&/g, " and ")
+          .replace(/[<>]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        const { audioStream } = tts.toStream(safeText || text);
+        const chunks: Buffer[] = [];
+        for await (const chunk of audioStream) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        return Buffer.concat(chunks);
+      })(),
+      8000,
+      "Neural TTS request timed out"
+    );
+    if (!audioBuffer || audioBuffer.length < 800) return null;
+    return audioBuffer.toString("base64");
+  } catch {
+    return null;
+  } finally {
+    try {
+      tts.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+// Endpoint: Natural English TTS (Human US/UK Dictionary Audio + Microsoft Neural TTS + Persistent Disk Cache)
 app.post("/api/tts", async (req: Request, res: Response) => {
   const startTime = Date.now();
   const visitorId = getVisitorId(req);
   try {
-    const { text, voice = "Kore" } = req.body;
+    const { text, accent: rawAccent = "us" } = req.body || {};
     if (!text || typeof text !== "string") {
       return res.status(400).json({ error: "Missing or invalid text" });
     }
 
-    const cleanText = text.trim();
+    const cleanText = text.trim().slice(0, 600);
     if (!cleanText) {
       return res.status(400).json({ error: "Empty text" });
     }
 
-    const cacheKey = `${voice}_${cleanText.toLowerCase()}`;
+    const accent: "us" | "uk" = rawAccent === "uk" ? "uk" : "us";
+    const cacheKey = `${accent}_${cleanText.toLowerCase()}`;
+    const cacheHash = crypto.createHash("sha256").update(cacheKey).digest("hex");
+    const diskPath = path.join(TTS_CACHE_DIR, `${cacheHash}.mp3`);
+
+    // Layer 1: In-memory cache
     if (ttsCache.has(cacheKey)) {
       recordAiRequestLog({
         endpoint: "tts",
-        modelUsed: "memory-cache",
+        modelUsed: "tts-memory-cache",
         cacheHit: true,
         status: "success",
         httpStatus: 200,
         latencyMs: Date.now() - startTime,
         visitorId,
       });
-      return res.json({ audio: ttsCache.get(cacheKey), format: "audio/wav" });
+      return res.json({ audio: ttsCache.get(cacheKey), format: "audio/mpeg", provider: "cache" });
     }
 
-    // Call gemini-3.8-flash-lite-tts with 8s timeout to avoid blocking
-    const response = await withTimeout(
-      ai.models.generateContent({
-        model: "gemini-3.8-flash-lite-tts",
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: cleanText,
-                speechMetadata: {
-                  style: "Natural, native American English speaker with authentic conversational intonation, proper pauses, and clear pronunciation",
-                },
-              },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: voice || "Kore" },
-            },
-          },
-        },
-      }),
-      8000,
-      "TTS request timed out"
-    );
-
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (!base64Audio) {
-      throw new Error("No audio returned from Gemini TTS");
+    // Layer 2: Persistent disk cache (survives restarts)
+    if (fs.existsSync(diskPath)) {
+      try {
+        const diskBuf = fs.readFileSync(diskPath);
+        if (diskBuf.length >= 800) {
+          const base64Audio = diskBuf.toString("base64");
+          if (ttsCache.size >= 300) {
+            const oldestKey = ttsCache.keys().next().value;
+            if (oldestKey) ttsCache.delete(oldestKey);
+          }
+          ttsCache.set(cacheKey, base64Audio);
+          recordAiRequestLog({
+            endpoint: "tts",
+            modelUsed: "tts-disk-cache",
+            cacheHit: true,
+            status: "success",
+            httpStatus: 200,
+            latencyMs: Date.now() - startTime,
+            visitorId,
+          });
+          return res.json({ audio: base64Audio, format: "audio/mpeg", provider: "disk-cache" });
+        }
+      } catch {
+        // fall through to synthesize
+      }
     }
 
-    const usage = extractTokenUsage(response);
-    ttsCache.set(cacheKey, base64Audio);
-    recordAiRequestLog({
-      endpoint: "tts",
-      modelUsed: "gemini-3.8-flash-lite-tts",
-      cacheHit: false,
-      status: "success",
-      httpStatus: 200,
-      latencyMs: Date.now() - startTime,
-      promptTokens: usage.promptTokens,
-      outputTokens: usage.outputTokens,
-      totalTokens: usage.totalTokens,
-      visitorId,
-    });
-    return res.json({ audio: base64Audio, format: "audio/wav" });
-  } catch (error: any) {
-    console.warn("TTS generation warning (client will use enhanced local voice):", error?.message || error);
-    recordAiRequestLog({
-      endpoint: "tts",
-      modelUsed: "gemini-3.8-flash-lite-tts",
-      cacheHit: false,
-      status: "error",
-      httpStatus: 503,
-      latencyMs: Date.now() - startTime,
-      errorMessage: error?.message || "TTS service unavailable",
-      visitorId,
-    });
-    return res.status(503).json({ error: "TTS service unavailable, use local fallback" });
+    // Deduplicate concurrent identical requests
+    let pending = inFlightTts.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        const wordCount = cleanText.split(/\s+/).filter(Boolean).length;
+        const isShortDictionaryTerm =
+          wordCount <= 3 &&
+          cleanText.length <= 35 &&
+          /^[A-Za-z][A-Za-z\s'’-]*$/.test(cleanText);
+
+        // Tier 1: Real human US/UK dictionary audio for words & short idioms
+        if (isShortDictionaryTerm) {
+          const dictAudio = await fetchHumanDictionaryAudio(cleanText, accent);
+          if (dictAudio) {
+            return { audio: dictAudio, provider: `human-dict-${accent}` };
+          }
+        }
+
+        // Tier 2: Microsoft Neural TTS (AvaMultilingualNeural US / SoniaNeural UK) for natural sentences & fallback
+        const neuralAudio = await synthesizeEdgeNeuralTts(cleanText, accent);
+        if (neuralAudio) {
+          return {
+            audio: neuralAudio,
+            provider: accent === "uk" ? "edge-en-GB-SoniaNeural" : "edge-en-US-AvaMultilingualNeural",
+          };
+        }
+
+        // Tier 2b: If Neural TTS failed on a longer phrase, still try Youdao as secondary cloud fallback
+        if (!isShortDictionaryTerm && cleanText.length <= 160) {
+          const fallbackDictAudio = await fetchHumanDictionaryAudio(cleanText, accent);
+          if (fallbackDictAudio) {
+            return { audio: fallbackDictAudio, provider: `human-dict-${accent}` };
+          }
+        }
+
+        return null;
+      })();
+
+      inFlightTts.set(cacheKey, pending);
+      pending.finally(() => {
+        inFlightTts.delete(cacheKey);
+      });
+    }
+
+    const result = await pending;
+    if (result?.audio) {
+      saveTtsToCaches(cacheKey, diskPath, result.audio);
+      recordAiRequestLog({
+        endpoint: "tts",
+        modelUsed: result.provider,
+        cacheHit: false,
+        status: "success",
+        httpStatus: 200,
+        latencyMs: Date.now() - startTime,
+        visitorId,
+      });
+      return res.json({
+        audio: result.audio,
+        format: "audio/mpeg",
+        provider: result.provider,
+      });
+    }
+
+    // Tier 3: Emergency local browser voice fallback (HTTP 200, zero error noise)
+    return res.json({ audio: null, fallback: "local" });
+  } catch {
+    return res.json({ audio: null, fallback: "local" });
   }
 });
 
-// Endpoint: Evaluate user sentence (with scenario & reference example completeness check)
+// Endpoint: Evaluate user sentence (supports true free-writing mode + legacy scenario check)
 app.post("/api/evaluate-sentence", async (req: Request, res: Response) => {
   const startTime = Date.now();
   const visitorId = getVisitorId(req);
@@ -924,12 +1319,21 @@ app.post("/api/evaluate-sentence", async (req: Request, res: Response) => {
       scenarioChinese,
       scenarioDescription,
       referenceEnglish,
+      mode,
+      inspirationTopic,
     } = req.body;
     if (!expression || !userSentence) {
       return res.status(400).json({ error: "Missing expression or userSentence" });
     }
 
-    const cacheKey = `v7_complete_${expression.toLowerCase().trim()}:::${userSentence.toLowerCase().trim()}:::${(scenarioChinese || "").slice(0, 40)}:::${(referenceEnglish || "").slice(0, 40)}`;
+    const isFreewrite = mode === "freewrite";
+    const hasChineseMix = /[\u4e00-\u9fff]/.test(String(userSentence || ""));
+    const cleanInspiration =
+      typeof inspirationTopic === "string" ? inspirationTopic.trim().slice(0, 140) : "";
+
+    const cacheKey = isFreewrite
+      ? `v9_freewrite_${expression.toLowerCase().trim()}:::${userSentence.toLowerCase().trim()}:::${cleanInspiration.slice(0, 40)}`
+      : `v9_complete_${expression.toLowerCase().trim()}:::${userSentence.toLowerCase().trim()}:::${(scenarioChinese || "").slice(0, 40)}:::${(referenceEnglish || "").slice(0, 40)}`;
     if (evaluationCache.has(cacheKey)) {
       recordAiRequestLog({
         endpoint: "evaluate-sentence",
@@ -946,12 +1350,61 @@ app.post("/api/evaluate-sentence", async (req: Request, res: Response) => {
     const quotaGate = enforceAiQuotaOrRespond(req, res);
     if (!quotaGate.allowed) return;
 
-    const hasScenarioTarget = Boolean(
-      (scenarioChinese && String(scenarioChinese).trim()) ||
-        (referenceEnglish && String(referenceEnglish).trim())
-    );
+    const hasScenarioTarget =
+      !isFreewrite &&
+      Boolean(
+        (scenarioChinese && String(scenarioChinese).trim()) ||
+          (referenceEnglish && String(referenceEnglish).trim())
+      );
 
-    const prompt = `You are a world-class bilingual native English speaking and writing coach.
+    const prompt = isFreewrite
+      ? `You are a world-class bilingual native English speaking and writing coach.
+Target English expression to practice: "${expression}"
+User's own original sentence: "${userSentence}"
+${cleanInspiration ? `Optional inspiration topic shown to user (purely optional, user is free to write about ANYTHING): "${cleanInspiration}"` : ""}
+
+TASK & GOAL:
+This is TRUE FREE-WRITING PRACTICE (自由造句). The user is creating their OWN real-life sentence using "${expression}".
+CRITICAL: Do NOT penalize the user for writing about any topic they choose, and do NOT expect them to match any textbook example or the optional inspiration topic!
+${
+  hasChineseMix
+    ? `
+MIXED CHINESE-ENGLISH INPUT SUPPORT (中英混写包容):
+Notice that the user mixed some Chinese words into their English sentence because they got stuck on supporting vocabulary! This is EXPLICITLY ALLOWED and ENCOURAGED!
+- Do NOT harshly penalize them or mark "isSentenceComplete": false just because they wrote a few supporting words in Chinese!
+- If they used "${expression}" accurately within a complete thought, give an encouraging score (typically 76–88 depending on how well "${expression}" and the English parts fit).
+- In "feedback", praise how they used "${expression}" AND explicitly teach the idiomatic English equivalents for every Chinese word/phrase they inserted (e.g. "「梦寐以求的」可以说 dream").
+- In "nativeAlternative", you MUST seamlessly translate ALL Chinese words into natural, 100% pure English (ZERO Chinese characters in "nativeAlternative"!) while preserving their exact story and keeping "${expression}".`
+    : ""
+}
+
+Evaluate ONLY these 3 dimensions:
+1. TARGET EXPRESSION USAGE ("usesTargetExpression"):
+- Check whether the user genuinely used "${expression}" (allowing natural tense, inflection, pronoun/object substitution like "ordering me around" for "order someone around") accurately in context.
+- If they did NOT use "${expression}" at all, set "usesTargetExpression": false, explain kindly in Chinese in "feedback", and set score <= 60, status = "needs_work".
+
+2. SENTENCE COMPLETENESS ("isSentenceComplete"):
+- Check whether the user wrote a complete, meaningful sentence (not just an isolated fragment or pasting only "${expression}").
+- If it is only a fragment/phrase without a complete thought, set "isSentenceComplete": false, add a short Chinese note in "missingParts", and set score <= 55, status = "needs_work".
+- Otherwise set "isSentenceComplete": true and "missingParts": [].
+
+3. GRAMMAR, NATURALNESS & NATIVE POLISH ("nativeAlternative"):
+- Evaluate grammar, tense, collocations, and naturalness in Chinese in "feedback" (concise, warm, actionable, 2-3 sentences).
+- In "nativeAlternative" (母语者地道润色版本):
+  * MUST be 100% pure English (translate any mixed Chinese words seamlessly).
+  * YOU MUST PRESERVE THE USER'S OWN STORY, MEANING, AND SUBJECT MATTER (never replace it with an unrelated textbook sentence).
+  * YOU MUST KEEP AND USE THE EXACT TARGET EXPRESSION "${expression}" (natural grammatical conjugations & pronoun adaptations are allowed). NEVER replace it with a synonym.
+  * If the user's sentence is already very natural and idiomatic, make only minimal polish or keep it close to their voice.
+- In "alternativeAnalysis": 1 concise Chinese sentence explaining what makes the polished version sound even more native.
+
+4. BILINGUAL TRANSLATION & HIGHLIGHT ALIGNMENT (for saving as the user's personal review card):
+- "userZhTranslation": Natural, accurate Chinese translation of the user's submitted sentence "${userSentence}".
+- "userZhHighlight": Exact contiguous Chinese substring copied VERBATIM from "userZhTranslation" corresponding to "${expression}" (or "" if "${expression}" was not used).
+- "nativeZhTranslation": Natural, accurate Chinese translation of your "nativeAlternative".
+- "nativeZhHighlight": Exact contiguous Chinese substring copied VERBATIM from "nativeZhTranslation" corresponding to "${expression}".
+
+Return ONLY valid JSON matching the schema.`
+      : `You are a world-class bilingual native English speaking and writing coach.
 Target English expression to practice: "${expression}"
 User's submitted input: "${userSentence}"
 ${scenarioChinese ? `Target Real-Life Chinese Meaning/Prompt (用户本应表达的完整意思): "${scenarioChinese}"` : ""}
@@ -981,13 +1434,19 @@ Check whether the user wrote a complete, meaningful sentence (not just an isolat
 }
 
 2. EXPRESSION & GRAMMAR CHECK:
-Evaluate whether "${expression}" is used accurately and naturally, along with grammar, tense, and collocations.
+Evaluate whether "${expression}" is used accurately and naturally ("usesTargetExpression"), along with grammar, tense, and collocations.
 
 3. COMPLETE NATIVE POLISH ("nativeAlternative"):
 CRITICAL INSTRUCTION - TARGET EXPRESSION MUST BE PRESERVED AND MEANING MUST BE COMPLETE:
 - In "nativeAlternative" (母语者润色版本), YOU MUST KEEP AND USE THE EXACT TARGET EXPRESSION "${expression}" (natural grammatical conjugations like past tense, gerund, or 3rd-person singular are allowed).
 - NEVER REPLACE OR SUBSTITUTE "${expression}" WITH ANY SYNONYM.
 - If the user's sentence was incomplete or missed parts of the Chinese prompt/reference example, "nativeAlternative" MUST be a COMPLETE, natural native sentence that covers the FULL intended scenario meaning while preserving "${expression}".
+
+4. BILINGUAL TRANSLATION & HIGHLIGHT ALIGNMENT:
+- "userZhTranslation": Natural Chinese translation of "${userSentence}".
+- "userZhHighlight": Exact contiguous Chinese substring copied VERBATIM from "userZhTranslation" corresponding to "${expression}".
+- "nativeZhTranslation": Natural Chinese translation of "nativeAlternative".
+- "nativeZhHighlight": Exact contiguous Chinese substring copied VERBATIM from "nativeZhTranslation" corresponding to "${expression}".
 
 Return ONLY valid JSON matching the schema.`;
 
@@ -1003,6 +1462,7 @@ Return ONLY valid JSON matching the schema.`;
             isGrammaticallyCorrect: { type: Type.BOOLEAN },
             isCollocationNatural: { type: Type.BOOLEAN },
             isSentenceComplete: { type: Type.BOOLEAN },
+            usesTargetExpression: { type: Type.BOOLEAN },
             missingParts: {
               type: Type.ARRAY,
               items: { type: Type.STRING },
@@ -1014,6 +1474,10 @@ Return ONLY valid JSON matching the schema.`;
               type: Type.ARRAY,
               items: { type: Type.STRING },
             },
+            userZhTranslation: { type: Type.STRING },
+            userZhHighlight: { type: Type.STRING },
+            nativeZhTranslation: { type: Type.STRING },
+            nativeZhHighlight: { type: Type.STRING },
           },
           required: [
             "score",
@@ -1021,11 +1485,16 @@ Return ONLY valid JSON matching the schema.`;
             "isGrammaticallyCorrect",
             "isCollocationNatural",
             "isSentenceComplete",
+            "usesTargetExpression",
             "missingParts",
             "feedback",
             "nativeAlternative",
             "alternativeAnalysis",
             "praisePoints",
+            "userZhTranslation",
+            "userZhHighlight",
+            "nativeZhTranslation",
+            "nativeZhHighlight",
           ],
         },
       },
@@ -1036,6 +1505,8 @@ Return ONLY valid JSON matching the schema.`;
 
     const validStatuses = new Set(["perfect", "natural", "minor_slip", "needs_work"]);
     const isComplete = typeof parsed.isSentenceComplete === "boolean" ? parsed.isSentenceComplete : true;
+    const usesTargetExpression =
+      typeof parsed.usesTargetExpression === "boolean" ? parsed.usesTargetExpression : true;
     const missingParts = Array.isArray(parsed.missingParts)
       ? parsed.missingParts.filter((item: any) => typeof item === "string" && item.trim().length > 0)
       : [];
@@ -1051,6 +1522,24 @@ Return ONLY valid JSON matching the schema.`;
       ? "minor_slip"
       : "needs_work";
 
+    const userZhTranslation =
+      typeof parsed.userZhTranslation === "string" ? parsed.userZhTranslation.trim() : "";
+    const rawUserZhHighlight =
+      typeof parsed.userZhHighlight === "string" ? parsed.userZhHighlight.trim() : "";
+    const userZhHighlight =
+      rawUserZhHighlight && userZhTranslation.includes(rawUserZhHighlight)
+        ? rawUserZhHighlight
+        : "";
+
+    const nativeZhTranslation =
+      typeof parsed.nativeZhTranslation === "string" ? parsed.nativeZhTranslation.trim() : "";
+    const rawNativeZhHighlight =
+      typeof parsed.nativeZhHighlight === "string" ? parsed.nativeZhHighlight.trim() : "";
+    const nativeZhHighlight =
+      rawNativeZhHighlight && nativeZhTranslation.includes(rawNativeZhHighlight)
+        ? rawNativeZhHighlight
+        : "";
+
     // Ensure fallback defaults so frontend never breaks
     const safeResult = {
       score: rawScore,
@@ -1058,11 +1547,16 @@ Return ONLY valid JSON matching the schema.`;
       isGrammaticallyCorrect: parsed.isGrammaticallyCorrect ?? true,
       isCollocationNatural: parsed.isCollocationNatural ?? true,
       isSentenceComplete: isComplete,
+      usesTargetExpression,
       missingParts,
       feedback: parsed.feedback || "造句地道自然，用词准确契合语境。",
       nativeAlternative: parsed.nativeAlternative || referenceEnglish || userSentence,
       alternativeAnalysis: parsed.alternativeAnalysis || "母语者常用更加地道轻盈的口语搭配。",
       praisePoints: Array.isArray(parsed.praisePoints) && parsed.praisePoints.length > 0 ? parsed.praisePoints : ["积极产出练习"],
+      userZhTranslation,
+      userZhHighlight,
+      nativeZhTranslation,
+      nativeZhHighlight,
     };
 
     evaluationCache.set(cacheKey, safeResult);
@@ -1515,6 +2009,397 @@ app.patch("/api/admin/beta/invites/:code", requireAdmin, (req: Request, res: Res
   } catch (err) {
     console.error("Error updating invite code:", err);
     return res.status(500).json({ error: "更新邀请码状态失败" });
+  }
+});
+
+// ============================================================================
+// Styled Excel (.xlsx) Export, Standard Import Template, Parser & AI Batch Enrich
+// ============================================================================
+
+app.post("/api/export/xlsx", async (req: Request, res: Response) => {
+  try {
+    const cards = req.body?.cards;
+    if (!Array.isArray(cards)) {
+      return res.status(400).json({ error: "缺少有效的词库卡片列表" });
+    }
+    const safeCards = cards.slice(0, 2000);
+    const buffer = await buildExportWorkbookBuffer(safeCards);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="nativeflow-cards-${dateStamp}.xlsx"`
+    );
+    return res.send(buffer);
+  } catch (err) {
+    console.error("Error exporting xlsx:", err);
+    return res.status(500).json({ error: "生成 Excel 词库文件失败，请稍后重试" });
+  }
+});
+
+app.get("/api/import/template.xlsx", async (_req: Request, res: Response) => {
+  try {
+    const buffer = await buildTemplateWorkbookBuffer();
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    res.setHeader(
+      "Content-Disposition",
+      'attachment; filename="nativeflow-import-template.xlsx"'
+    );
+    return res.send(buffer);
+  } catch (err) {
+    console.error("Error generating xlsx template:", err);
+    return res.status(500).json({ error: "生成导入模板失败，请稍后重试" });
+  }
+});
+
+app.post("/api/import/parse", async (req: Request, res: Response) => {
+  try {
+    const { fileName, base64 } = req.body || {};
+    if (typeof base64 !== "string" || !base64.trim()) {
+      return res.status(400).json({ error: "未收到有效的文件内容" });
+    }
+    const cleanName = typeof fileName === "string" ? fileName.trim().slice(0, 160) : "import.xlsx";
+    const lower = cleanName.toLowerCase();
+    if (!lower.endsWith(".xlsx") && !lower.endsWith(".csv") && !lower.endsWith(".txt")) {
+      return res.status(400).json({ error: "仅支持 .xlsx 或 .csv 格式的表格文件" });
+    }
+    const buffer = Buffer.from(base64, "base64");
+    if (buffer.length === 0 || buffer.length > 6 * 1024 * 1024) {
+      return res.status(400).json({ error: "文件为空或超过 6MB 大小限制" });
+    }
+    const parsed = await parseImportedSpreadsheet(buffer, cleanName);
+    return res.json(parsed);
+  } catch (err) {
+    console.error("Error parsing spreadsheet:", err);
+    return res.status(400).json({
+      error: "无法解析该表格文件，请确认它是标准的 .xlsx 或 UTF-8 .csv 文件",
+    });
+  }
+});
+
+app.post("/api/enrich-expressions-batch", async (req: Request, res: Response) => {
+  const startTime = Date.now();
+  const visitorId = getVisitorId(req);
+  try {
+    const rawItems = req.body?.items;
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      return res.status(400).json({ error: "缺少待补全的表达列表" });
+    }
+
+    const promptVersion = "v10_zh_highlight";
+    const items = rawItems
+      .slice(0, 10)
+      .map((item: any) => ({
+        expression: String(item?.expression || "").trim().slice(0, 120),
+        chineseMeaning: String(item?.chineseMeaning || "").trim().slice(0, 120),
+        register: String(item?.register || "").trim().slice(0, 30),
+      }))
+      .filter((item) => item.expression.length > 0);
+
+    if (items.length === 0) {
+      return res.status(400).json({ error: "未找到有效的英文表达" });
+    }
+
+    const resolvedMap = new Map<string, any>();
+    const uncachedItems: typeof items = [];
+    let cachedCount = 0;
+
+    for (const item of items) {
+      const normalizedExpr = item.expression.toLowerCase().replace(/\s+/g, " ");
+      const globalKey = `${normalizedExpr}:::`;
+      const cacheKey = `${promptVersion}_${normalizedExpr}_`;
+
+      const memHit = analysisCache.get(cacheKey);
+      if (memHit && memHit.chineseMeaning && memHit.phoneticUs) {
+        resolvedMap.set(normalizedExpr, memHit);
+        cachedCount += 1;
+        continue;
+      }
+
+      const dbHit = getGlobalCachedExpression(globalKey, promptVersion);
+      if (dbHit && dbHit.chineseMeaning && dbHit.phoneticUs) {
+        analysisCache.set(cacheKey, dbHit);
+        resolvedMap.set(normalizedExpr, dbHit);
+        cachedCount += 1;
+        continue;
+      }
+
+      uncachedItems.push(item);
+    }
+
+    let generatedCount = 0;
+    if (uncachedItems.length > 0) {
+      const itemListText = uncachedItems
+        .map((it, idx) => {
+          const hints: string[] = [];
+          if (it.chineseMeaning) hints.push(`user meaning hint: "${it.chineseMeaning}"`);
+          if (it.register) hints.push(`category hint: "${it.register}"`);
+          return `${idx + 1}. "${it.expression}"${hints.length ? ` (${hints.join(", ")})` : ""}`;
+        })
+        .join("\n");
+
+      const prompt = `Act as an expert bilingual lexicographer (Oxford/Collins & 不背单词).
+Enrich ALL ${uncachedItems.length} English expressions below in ONE structured JSON response.
+
+Expressions to enrich:
+${itemListText}
+
+For EACH expression (keep exact input order, and set "inputExpression" to the exact input string):
+- spellingStatus: strictly one of "valid", "corrected", or "unrecognized":
+  * "valid": the input is already a valid English word/phrase/idiom (minor spacing/capitalization cleanup only).
+  * "corrected": the input has an obvious, high-confidence spelling typo (e.g. "come imto view" -> "come into view", "definately" -> "definitely"). Set "expression" to the corrected canonical form.
+  * "unrecognized": the input is gibberish, random letters, or too garbled to identify with high confidence (e.g. "asdfgh", "cm vw"). DO NOT guess a random word — keep "expression" equal to "inputExpression" and set "chineseMeaning" to "".
+- expression: clean canonical English form (or original "inputExpression" if unrecognized)
+- phoneticUs: US IPA (e.g. /ˌkɔːl ɪt ə ˈdeɪ/, or "" if unrecognized)
+- phoneticUk: UK IPA (or "" if unrecognized)
+- partOfSpeech: concise Chinese category (e.g. "口语习语", "短语动词", "动词短语", "名词短语", "高频形容词")
+- chineseMeaning: accurate, concise Chinese meaning (<= 15 Chinese chars, or "" if unrecognized)
+- englishDefinition: 1 concise learner's English definition (or "" if unrecognized)
+- register: strictly either "日常生活" or "职场" (default "日常生活" unless strictly workplace/business)
+- level: CEFR ("A2", "B1", "B2", "C1", or "C2")
+- nuance: 1-2 concise sentences in Chinese explaining when/why native speakers use it and tone (or "" if unrecognized)
+- collocations: 2 high-frequency natural collocations ({ phrase, translation }), or [] if unrecognized
+- examples: 2 vivid everyday-life bilingual examples ({ scene, scenarioDescription, en, zh, zhHighlight }) where EVERY "en" sentence MUST directly contain the canonical "expression" (or its standard verb/pronoun inflection) so it works cleanly in fill-in-the-blank cloze exercises, and "zhHighlight" is the exact contiguous Chinese substring in "zh" corresponding to the expression (or [] if unrecognized)
+- memoryHook: 1 concise memorable Chinese memory hook`;
+
+      const { response, modelUsed } = await generateContentWithRetryAndFallback({
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              items: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    inputExpression: { type: Type.STRING },
+                    spellingStatus: { type: Type.STRING },
+                    expression: { type: Type.STRING },
+                    phoneticUs: { type: Type.STRING },
+                    phoneticUk: { type: Type.STRING },
+                    partOfSpeech: { type: Type.STRING },
+                    chineseMeaning: { type: Type.STRING },
+                    englishDefinition: { type: Type.STRING },
+                    register: { type: Type.STRING },
+                    level: { type: Type.STRING },
+                    nuance: { type: Type.STRING },
+                    memoryHook: { type: Type.STRING },
+                    collocations: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          phrase: { type: Type.STRING },
+                          translation: { type: Type.STRING },
+                        },
+                        required: ["phrase", "translation"],
+                      },
+                    },
+                    examples: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          scene: { type: Type.STRING },
+                          scenarioDescription: { type: Type.STRING },
+                          en: { type: Type.STRING },
+                          zh: { type: Type.STRING },
+                          zhHighlight: { type: Type.STRING },
+                        },
+                        required: ["scene", "en", "zh"],
+                      },
+                    },
+                  },
+                  required: [
+                    "inputExpression",
+                    "spellingStatus",
+                    "expression",
+                    "phoneticUs",
+                    "chineseMeaning",
+                    "englishDefinition",
+                    "register",
+                    "nuance",
+                    "collocations",
+                    "examples",
+                  ],
+                },
+              },
+            },
+            required: ["items"],
+          },
+        },
+      });
+
+      const parsed = JSON.parse(extractJsonText(response.text));
+      const usage = extractTokenUsage(response);
+      const returnedList = Array.isArray(parsed?.items) ? parsed.items : [];
+
+      for (let idx = 0; idx < returnedList.length; idx += 1) {
+        const entry = returnedList[idx];
+        const fallbackInput = uncachedItems[idx]?.expression || entry?.expression || "";
+        const lookupKey = String(entry?.inputExpression || fallbackInput)
+          .trim()
+          .toLowerCase()
+          .replace(/\s+/g, " ");
+        if (!lookupKey) continue;
+
+        const rawStatus = String(entry?.spellingStatus || "valid").trim().toLowerCase();
+        const rawExpr = String(entry?.expression || fallbackInput).trim();
+        const exprChanged =
+          rawExpr.toLowerCase().replace(/\s+/g, " ") !== lookupKey;
+        const spellingStatus: "valid" | "corrected" | "unrecognized" =
+          rawStatus === "unrecognized"
+            ? "unrecognized"
+            : rawStatus === "corrected" || exprChanged
+            ? "corrected"
+            : "valid";
+
+        const regStr = String(entry?.register || "").toLowerCase();
+        const normalizedRegister =
+          regStr.includes("职场") ||
+          regStr.includes("工作") ||
+          regStr.includes("商务") ||
+          regStr.includes("办公")
+            ? "职场"
+            : "日常生活";
+
+        const normalizedEntry = {
+          spellingStatus,
+          expression:
+            spellingStatus === "unrecognized"
+              ? fallbackInput.trim()
+              : rawExpr || fallbackInput.trim(),
+          phoneticUs:
+            spellingStatus === "unrecognized"
+              ? ""
+              : String(entry?.phoneticUs || "").trim(),
+          phoneticUk:
+            spellingStatus === "unrecognized"
+              ? ""
+              : String(entry?.phoneticUk || "").trim(),
+          partOfSpeech:
+            spellingStatus === "unrecognized"
+              ? "待确认"
+              : String(entry?.partOfSpeech || "高频表达").trim(),
+          chineseMeaning:
+            spellingStatus === "unrecognized"
+              ? ""
+              : String(entry?.chineseMeaning || "").trim(),
+          englishDefinition:
+            spellingStatus === "unrecognized"
+              ? ""
+              : String(entry?.englishDefinition || "").trim(),
+          register: normalizedRegister,
+          tags: [normalizedRegister],
+          level: /^(A1|A2|B1|B2|C1|C2)$/i.test(String(entry?.level || "").trim())
+            ? String(entry.level).trim().toUpperCase()
+            : "B2",
+          nuance:
+            spellingStatus === "unrecognized"
+              ? ""
+              : String(entry?.nuance || "").trim(),
+          memoryHook:
+            spellingStatus === "unrecognized"
+              ? ""
+              : String(entry?.memoryHook || "").trim(),
+          collocations:
+            spellingStatus === "unrecognized"
+              ? []
+              : (Array.isArray(entry?.collocations) ? entry.collocations : [])
+                  .map((c: any) => ({
+                    phrase: String(c?.phrase || "").trim(),
+                    translation: String(c?.translation || "").trim(),
+                  }))
+                  .filter((c: any) => c.phrase)
+                  .slice(0, 3),
+          examples:
+            spellingStatus === "unrecognized"
+              ? []
+              : (Array.isArray(entry?.examples) ? entry.examples : [])
+                  .map((eg: any) => {
+                    const zh = String(eg?.zh || "").trim();
+                    const zhH = String(eg?.zhHighlight || "").trim();
+                    return {
+                      scene: String(eg?.scene || "[日常生活 / 真实语境]").trim(),
+                      scenarioDescription: String(eg?.scenarioDescription || "").trim(),
+                      en: String(eg?.en || "").trim(),
+                      zh,
+                      zhHighlight: zhH && zh.includes(zhH) ? zhH : "",
+                    };
+                  })
+                  .filter((eg: any) => eg.en)
+                  .slice(0, 2),
+        };
+
+        resolvedMap.set(lookupKey, normalizedEntry);
+        if (spellingStatus !== "unrecognized" && normalizedEntry.chineseMeaning) {
+          const canonicalKey = normalizedEntry.expression
+            .toLowerCase()
+            .replace(/\s+/g, " ");
+          const cacheKey = `${promptVersion}_${canonicalKey}_`;
+          const globalKey = `${canonicalKey}:::`;
+          analysisCache.set(cacheKey, normalizedEntry);
+          saveGlobalCachedExpression(globalKey, promptVersion, normalizedEntry);
+        }
+        generatedCount += 1;
+      }
+
+      recordAiRequestLog({
+        endpoint: "enrich-expressions-batch",
+        modelUsed,
+        cacheHit: false,
+        status: "success",
+        httpStatus: 200,
+        latencyMs: Date.now() - startTime,
+        promptTokens: usage.promptTokens,
+        outputTokens: usage.outputTokens,
+        totalTokens: usage.totalTokens,
+        visitorId,
+      });
+    } else {
+      recordAiRequestLog({
+        endpoint: "enrich-expressions-batch",
+        modelUsed: "batch-cache-hit",
+        cacheHit: true,
+        status: "success",
+        httpStatus: 200,
+        latencyMs: Date.now() - startTime,
+        visitorId,
+      });
+    }
+
+    const enrichedByKey: Record<string, any> = {};
+    for (const [k, v] of resolvedMap.entries()) {
+      enrichedByKey[k] = v;
+    }
+
+    return res.json({
+      enrichedByKey,
+      cachedCount,
+      generatedCount,
+    });
+  } catch (error: any) {
+    console.error("Error batch enriching expressions:", error);
+    const friendlyError = parseErrorMessage(error);
+    recordAiRequestLog({
+      endpoint: "enrich-expressions-batch",
+      modelUsed: error?._lastModel || CANDIDATE_MODELS[0],
+      cacheHit: false,
+      status: "error",
+      httpStatus: 503,
+      latencyMs: Date.now() - startTime,
+      errorMessage: error?.message || friendlyError,
+      visitorId,
+    });
+    return res.status(503).json({ error: friendlyError });
   }
 });
 

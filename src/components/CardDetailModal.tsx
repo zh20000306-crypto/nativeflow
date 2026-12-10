@@ -1,26 +1,41 @@
 import React, { useEffect } from 'react';
 import { X } from 'lucide-react';
-import { ExpressionCard } from '../types/card';
+import {
+  CollectSentenceContext,
+  CollectedVocabItem,
+  DictionaryLookupResult,
+  ExpressionCard,
+} from '../types/card';
 import { CardView } from './CardView';
 
 interface CardDetailModalProps {
   card: ExpressionCard | null;
-  initialTab?: 'details' | 'sentences';
   onClose: () => void;
-  onToggleStar: (id: string) => void;
   onNavigateToReview?: () => void;
+  onUpdateCard?: (updatedCard: ExpressionCard) => void;
+  collectedVocab?: CollectedVocabItem[];
+  onCollectExpression?: (
+    expr: string,
+    context?: CollectSentenceContext,
+    lookupData?: DictionaryLookupResult | null
+  ) => Promise<CollectedVocabItem | void> | CollectedVocabItem | void;
+  onUncollectExpression?: (expr: string) => Promise<void> | void;
 }
 
 export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   card,
-  initialTab = 'details',
   onClose,
-  onToggleStar,
   onNavigateToReview,
+  onUpdateCard,
+  collectedVocab = [],
+  onCollectExpression,
+  onUncollectExpression,
 }) => {
   useEffect(() => {
     if (!card) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea') return;
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -51,9 +66,11 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
         <CardView
           card={card}
-          initialTab={initialTab}
-          onToggleStar={onToggleStar}
           onNavigateToReview={onNavigateToReview}
+          onUpdateCard={onUpdateCard}
+          collectedVocab={collectedVocab}
+          onCollectExpression={onCollectExpression}
+          onUncollectExpression={onUncollectExpression}
         />
       </div>
     </div>

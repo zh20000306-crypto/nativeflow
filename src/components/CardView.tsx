@@ -1,32 +1,58 @@
 import React, { useState } from 'react';
 import {
   Volume2,
-  Star,
   Sparkles,
-  History,
   Clock,
   Layers,
   Lightbulb,
   CheckCircle2,
   AlertCircle,
   Quote,
-  ChevronLeft,
-  ChevronRight,
-  Copy,
-  Check,
-  BookOpen,
+  ChevronDown,
+  ChevronUp,
   Calendar,
+  Bookmark,
+  BookmarkCheck,
+  Trash2,
+  Star,
+  Pencil,
+  Check,
+  X,
+  Loader2,
 } from 'lucide-react';
-import { ExpressionCard } from '../types/card';
-import { speakEnglish } from '../utils/audio';
+import {
+  CollectSentenceContext,
+  CollectedVocabItem,
+  DictionaryLookupResult,
+  ExampleSentence,
+  ExpressionCard,
+  UserSentenceRecord,
+} from '../types/card';
+import { postJson } from '../utils/api';
+import { prefetchCardAudio, speakEnglish } from '../utils/audio';
+import {
+  findMatchingSentenceRecord,
+  getBestEnglishFromUserSentence,
+  getSystemExamples,
+  getUnsavedHistoricalSentences,
+  getUserExamples,
+  promoteHistoricalSentenceToUserExample,
+  removeUserExampleFromCard,
+  togglePinUserExampleOnCard,
+} from '../utils/userExamples';
 import { InteractiveExampleSentence } from './InteractiveExampleSentence';
-import { SentenceAnalysisModal } from './SentenceAnalysisModal';
 
 interface CardViewProps {
   card: ExpressionCard;
-  initialTab?: 'details' | 'sentences';
-  onToggleStar: (id: string) => void;
   onNavigateToReview?: () => void;
+  onUpdateCard?: (updatedCard: ExpressionCard) => void;
+  collectedVocab?: CollectedVocabItem[];
+  onCollectExpression?: (
+    expr: string,
+    context?: CollectSentenceContext,
+    lookupData?: DictionaryLookupResult | null
+  ) => Promise<CollectedVocabItem | void> | CollectedVocabItem | void;
+  onUncollectExpression?: (expr: string) => Promise<void> | void;
   onNext?: () => void;
   onPrev?: () => void;
   currentIndex?: number;
@@ -36,40 +62,161 @@ interface CardViewProps {
 
 export const CardView: React.FC<CardViewProps> = ({
   card,
-  initialTab = 'details',
-  onToggleStar,
   onNavigateToReview,
+  onUpdateCard,
+  collectedVocab = [],
+  onCollectExpression,
+  onUncollectExpression,
   onNext,
   onPrev,
   currentIndex,
   totalCards,
 }) => {
-  const [activeTab, setActiveTab] = useState<'details' | 'sentences'>(initialTab);
-  const [sentenceIdx, setSentenceIdx] = useState(0);
   const [copiedExampleIdx, setCopiedExampleIdx] = useState<number | null>(null);
-  const [analysisTarget, setAnalysisTarget] = useState<{
-    sentence: string;
-    translation?: string;
-    expression?: string;
-  } | null>(null);
+  const [exampleSectionTab, setExampleSectionTab] = useState<'mine' | 'system'>(() =>
+    getUserExamples(card).length > 0 || getUnsavedHistoricalSentences(card).length > 0
+      ? 'mine'
+      : 'system'
+  );
+  const [showAllUserExamples, setShowAllUserExamples] = useState(false);
+  const [expandedCritiques, setExpandedCritiques] = useState<Record<string, boolean>>({});
+  const [isEditingExpr, setIsEditingExpr] = useState(false);
+  const [editExprInput, setEditExprInput] = useState(card.expression);
+  const [editMeaningInput, setEditMeaningInput] = useState(card.chineseMeaning || '');
+  const [isRefreshingAi, setIsRefreshingAi] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
 
   React.useEffect(() => {
-    setActiveTab(initialTab);
-    setSentenceIdx(0);
-  }, [card.id, initialTab]);
+    setExampleSectionTab(
+      getUserExamples(card).length > 0 || getUnsavedHistoricalSentences(card).length > 0
+        ? 'mine'
+        : 'system'
+    );
+    setShowAllUserExamples(false);
+    setExpandedCritiques({});
+    setIsEditingExpr(false);
+    setEditExprInput(card.expression);
+    setEditMeaningInput(card.chineseMeaning || '');
+    setEditError(null);
+  }, [card.id]);
 
-  const handleOpenAnalysis = (sentence: string, translation?: string, expr?: string) => {
-    setAnalysisTarget({
-      sentence,
-      translation,
-      expression: expr || card.expression,
-    });
+  // Silently pre-warm audio for this card's expression, examples, English definition, and collocations
+  React.useEffect(() => {
+    prefetchCardAudio(card, { priority: 'high', includeExtras: true });
+  }, [card.id, card.expression, card.examples]);
+
+  const toggleCritique = (key: string) => {
+    setExpandedCritiques((prev) => ({
+      ...prev,
+      [key]: !prev[key],
+    }));
   };
 
   const handleCopyExample = (text: string, idx: number) => {
     navigator.clipboard.writeText(text);
     setCopiedExampleIdx(idx);
     setTimeout(() => setCopiedExampleIdx(null), 1800);
+  };
+
+  const handleOpenEditExpr = () => {
+    setEditExprInput(card.expression);
+    setEditMeaningInput(
+      (card.chineseMeaning || '').includes('拼写待确认') ? '' : card.chineseMeaning || ''
+    );
+    setEditError(null);
+    setIsEditingExpr(true);
+  };
+
+  const handleSaveTextOnly = () => {
+    if (!onUpdateCard) return;
+    const cleanExpr = editExprInput.trim().replace(/\s+/g, ' ');
+    if (!cleanExpr) {
+      setEditError('地道表达不能为空');
+      return;
+    }
+    const cleanMeaning = editMeaningInput.trim();
+    onUpdateCard({
+      ...card,
+      expression: cleanExpr,
+      chineseMeaning: cleanMeaning || card.chineseMeaning,
+      sentencePrompt: `请在真实场景中用 "${cleanExpr}" 造一个句子。`,
+    });
+    setIsEditingExpr(false);
+    setEditError(null);
+  };
+
+  const handleSaveAndRefreshAi = async () => {
+    if (!onUpdateCard) return;
+    const cleanExpr = editExprInput.trim().replace(/\s+/g, ' ');
+    if (!cleanExpr) {
+      setEditError('地道表达不能为空');
+      return;
+    }
+    const cleanMeaning = editMeaningInput.trim();
+    setIsRefreshingAi(true);
+    setEditError(null);
+    try {
+      const resp = await postJson<{
+        enrichedByKey?: Record<string, any>;
+      }>('/api/enrich-expressions-batch', {
+        items: [
+          {
+            expression: cleanExpr,
+            chineseMeaning: cleanMeaning,
+            register: card.register,
+          },
+        ],
+      });
+      const lookupKey = cleanExpr.toLowerCase();
+      const aiData =
+        resp?.enrichedByKey?.[lookupKey] ||
+        (resp?.enrichedByKey ? Object.values(resp.enrichedByKey)[0] : null);
+
+      if (!aiData || aiData.spellingStatus === 'unrecognized') {
+        setEditError('AI 仍未能识别该拼写，请检查英文拼写后再试，或点击「仅保存文字」。');
+        return;
+      }
+
+      const finalExpr = (aiData.expression || cleanExpr).trim();
+      const register = aiData.register === '职场' ? '职场' : card.register || '日常生活';
+      const existingUserExamples = getUserExamples(card);
+      const refreshedSystemExamples: ExampleSentence[] = Array.isArray(aiData.examples)
+        ? aiData.examples.slice(0, 2).map((eg: any) => ({
+            en: String(eg?.en || '').trim(),
+            zh: String(eg?.zh || '').trim(),
+            zhHighlight: String(eg?.zhHighlight || '').trim(),
+            scene: String(eg?.scene || `[${register} / 真实语境]`).trim(),
+            scenarioDescription: String(eg?.scenarioDescription || '').trim(),
+            source: 'system' as const,
+          })).filter((eg: ExampleSentence) => eg.en)
+        : getSystemExamples(card);
+
+      onUpdateCard({
+        ...card,
+        expression: finalExpr,
+        phoneticUs: aiData.phoneticUs || card.phoneticUs,
+        phoneticUk: aiData.phoneticUk || card.phoneticUk,
+        partOfSpeech: aiData.partOfSpeech || card.partOfSpeech,
+        chineseMeaning: cleanMeaning || aiData.chineseMeaning || card.chineseMeaning,
+        englishDefinition: aiData.englishDefinition || card.englishDefinition,
+        register,
+        tags: [register],
+        level: aiData.level || card.level,
+        nuance: aiData.nuance || card.nuance,
+        memoryHook: aiData.memoryHook || card.memoryHook,
+        collocations:
+          Array.isArray(aiData.collocations) && aiData.collocations.length > 0
+            ? aiData.collocations
+            : card.collocations,
+        examples: [...existingUserExamples, ...refreshedSystemExamples],
+        sentencePrompt: `请在真实场景中用 "${finalExpr}" 造一个句子。`,
+      });
+      setIsEditingExpr(false);
+    } catch (err: any) {
+      setEditError(err?.message || '重新拉取音标与例句失败，请稍后重试或点击「仅保存文字」');
+    } finally {
+      setIsRefreshingAi(false);
+    }
   };
 
   return (
@@ -88,67 +235,173 @@ export const CardView: React.FC<CardViewProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center space-x-2">
-          {currentIndex !== undefined && totalCards !== undefined && (
-            <span className="text-xs text-stone-400 dark:text-stone-500 font-mono font-medium mr-2">
+        {currentIndex !== undefined && totalCards !== undefined && (
+          <div className="flex items-center space-x-2">
+            <span className="text-xs text-stone-400 dark:text-stone-500 font-mono font-medium">
               {currentIndex + 1} / {totalCards}
             </span>
-          )}
-
-          <button
-            onClick={() => onToggleStar(card.id)}
-            className={`p-2 rounded-xl transition-all cursor-pointer ${
-              card.starred
-                ? 'text-amber-500 bg-amber-50/80 dark:bg-amber-950/50'
-                : 'text-stone-400 hover:text-stone-600 dark:hover:text-stone-200 hover:bg-[#F3ECE1] dark:hover:bg-stone-800'
-            }`}
-            title="收藏此卡片"
-          >
-            <Star className={`w-4 h-4 ${card.starred ? 'fill-current' : ''}`} />
-          </button>
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Hero Expression Header */}
       <div className="px-6 sm:px-8 pt-7 pb-5">
-        <div className="flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-3">
-          <div>
-            <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight font-serif text-stone-900 dark:text-stone-100">
-              {card.expression}
-            </h1>
+        {isEditingExpr ? (
+          <div className="p-4 rounded-2xl bg-[#FAF6F0] dark:bg-stone-800/60 border border-[#DFD5C5] dark:border-stone-700 space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-stone-800 dark:text-stone-200">
+                修改地道表达与释义（保留全部个人例句与复习进度）
+              </span>
+              <button
+                type="button"
+                disabled={isRefreshingAi}
+                onClick={() => {
+                  setIsEditingExpr(false);
+                  setEditError(null);
+                }}
+                className="p-1 text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 cursor-pointer"
+                aria-label="取消编辑"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
 
-            {/* Pronunciations */}
-            <div className="flex flex-wrap items-center gap-2.5 mt-2.5">
-              {card.phoneticUs && (
-                <button
-                  type="button"
-                  onClick={() => speakEnglish(card.expression, 'us')}
-                  className="group flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-[#F3ECE1] dark:bg-stone-800 hover:bg-[#F6EBDA] dark:hover:bg-amber-950/40 text-stone-700 dark:text-stone-300 hover:text-amber-800 dark:hover:text-amber-300 transition-all text-xs font-mono cursor-pointer border border-transparent hover:border-amber-300 dark:hover:border-amber-800"
-                >
-                  <span className="font-sans font-bold text-amber-700 dark:text-amber-400 text-[10px]">
-                    US
-                  </span>
-                  <span>{card.phoneticUs}</span>
-                  <Volume2 className="w-3.5 h-3.5 group-hover:scale-110 transition-transform text-stone-400 group-hover:text-amber-600" />
-                </button>
-              )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-stone-500 dark:text-stone-400 mb-1">
+                  英文表达
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  disabled={isRefreshingAi}
+                  value={editExprInput}
+                  onChange={(e) => setEditExprInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.stopPropagation();
+                      setIsEditingExpr(false);
+                    }
+                  }}
+                  placeholder="例如：come into view"
+                  className="w-full px-3 py-2 rounded-xl border border-[#D6C7B2] dark:border-stone-600 bg-[#FFFEFA] dark:bg-stone-900 text-stone-900 dark:text-stone-100 text-sm font-serif font-semibold focus:outline-none focus:ring-2 focus:ring-amber-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-stone-500 dark:text-stone-400 mb-1">
+                  中文释义（留空则由 AI 自动补全）
+                </label>
+                <input
+                  type="text"
+                  disabled={isRefreshingAi}
+                  value={editMeaningInput}
+                  onChange={(e) => setEditMeaningInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.stopPropagation();
+                      setIsEditingExpr(false);
+                    }
+                  }}
+                  placeholder="例如：进入视野"
+                  className="w-full px-3 py-2 rounded-xl border border-[#D6C7B2] dark:border-stone-600 bg-[#FFFEFA] dark:bg-stone-900 text-stone-900 dark:text-stone-100 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
+                />
+              </div>
+            </div>
 
-              {card.phoneticUk && (
-                <button
-                  type="button"
-                  onClick={() => speakEnglish(card.expression, 'uk')}
-                  className="group flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-[#F3ECE1] dark:bg-stone-800 hover:bg-[#F6EBDA] dark:hover:bg-amber-950/40 text-stone-700 dark:text-stone-300 hover:text-amber-800 dark:hover:text-amber-300 transition-all text-xs font-mono cursor-pointer border border-transparent hover:border-amber-300 dark:hover:border-amber-800"
-                >
-                  <span className="font-sans font-bold text-amber-700 dark:text-amber-400 text-[10px]">
-                    UK
-                  </span>
-                  <span>{card.phoneticUk}</span>
-                  <Volume2 className="w-3.5 h-3.5 group-hover:scale-110 transition-transform text-stone-400 group-hover:text-amber-600" />
-                </button>
-              )}
+            {editError && (
+              <div className="text-xs text-rose-700 dark:text-rose-300 flex items-start space-x-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{editError}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isRefreshingAi}
+                onClick={handleSaveTextOnly}
+                className="px-3 py-1.5 rounded-lg border border-[#D6C7B2] dark:border-stone-600 bg-[#FFFEFA] dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-[#F3ECE1] text-xs font-medium flex items-center space-x-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>仅保存文字</span>
+              </button>
+              <button
+                type="button"
+                disabled={isRefreshingAi}
+                onClick={handleSaveAndRefreshAi}
+                className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold flex items-center space-x-1.5 shadow-2xs cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                {isRefreshingAi ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>正在重新拉取...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>保存并重拉音标与例句</span>
+                  </>
+                )}
+              </button>
             </div>
           </div>
-        </div>
+        ) : (
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight font-serif text-stone-900 dark:text-stone-100">
+                {card.expression}
+              </h1>
+
+              {/* Pronunciations */}
+              <div className="flex flex-wrap items-center gap-2.5 mt-2.5">
+                {card.phoneticUs && (
+                  <button
+                    type="button"
+                    onClick={() => speakEnglish(card.expression, 'us')}
+                    className="group flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-[#F3ECE1] dark:bg-stone-800 hover:bg-[#F6EBDA] dark:hover:bg-amber-950/40 text-stone-700 dark:text-stone-300 hover:text-amber-800 dark:hover:text-amber-300 transition-all text-xs font-mono cursor-pointer border border-transparent hover:border-amber-300 dark:hover:border-amber-800"
+                  >
+                    <span className="font-sans font-bold text-amber-700 dark:text-amber-400 text-[10px]">
+                      US
+                    </span>
+                    <span>{card.phoneticUs}</span>
+                    <Volume2 className="w-3.5 h-3.5 group-hover:scale-110 transition-transform text-stone-400 group-hover:text-amber-600" />
+                  </button>
+                )}
+
+                {card.phoneticUk && (
+                  <button
+                    type="button"
+                    onClick={() => speakEnglish(card.expression, 'uk')}
+                    className="group flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-[#F3ECE1] dark:bg-stone-800 hover:bg-[#F6EBDA] dark:hover:bg-amber-950/40 text-stone-700 dark:text-stone-300 hover:text-amber-800 dark:hover:text-amber-300 transition-all text-xs font-mono cursor-pointer border border-transparent hover:border-amber-300 dark:hover:border-amber-800"
+                  >
+                    <span className="font-sans font-bold text-amber-700 dark:text-amber-400 text-[10px]">
+                      UK
+                    </span>
+                    <span>{card.phoneticUk}</span>
+                    <Volume2 className="w-3.5 h-3.5 group-hover:scale-110 transition-transform text-stone-400 group-hover:text-amber-600" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {onUpdateCard && (
+              <button
+                type="button"
+                onClick={handleOpenEditExpr}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center space-x-1 transition-colors shrink-0 whitespace-nowrap cursor-pointer ${
+                  card.partOfSpeech === '待确认' ||
+                  (card.chineseMeaning || '').includes('拼写待确认')
+                    ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700'
+                    : 'text-stone-500 dark:text-stone-400 hover:text-amber-800 dark:hover:text-amber-300 hover:bg-[#F3ECE1] dark:hover:bg-stone-800'
+                }`}
+                title="修改拼写或重新拉取音标与例句"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                <span>编辑表达</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Bilingual Definition Box */}
         <div className="mt-5 p-4 sm:p-5 rounded-2xl bg-[#FAF6F0] dark:bg-amber-950/25 border border-[#EAE2D6] dark:border-amber-900/50 space-y-3">
@@ -184,43 +437,8 @@ export const CardView: React.FC<CardViewProps> = ({
         </div>
       </div>
 
-      {/* Tabs */}
-      <div className="px-6 border-b border-[#EFE8DC] dark:border-stone-800 flex items-center space-x-6 text-sm">
-        <button
-          onClick={() => setActiveTab('details')}
-          className={`pb-3 font-semibold relative transition-colors cursor-pointer ${
-            activeTab === 'details'
-              ? 'text-amber-800 dark:text-amber-400'
-              : 'text-stone-500 hover:text-stone-800 dark:hover:text-stone-200'
-          }`}
-        >
-          语境例句与拆解
-          {activeTab === 'details' && (
-            <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-amber-600 rounded-full" />
-          )}
-        </button>
-
-        <button
-          onClick={() => setActiveTab('sentences')}
-          className={`pb-3 font-semibold relative transition-colors flex items-center space-x-1.5 cursor-pointer ${
-            activeTab === 'sentences'
-              ? 'text-amber-800 dark:text-amber-400'
-              : 'text-stone-500 hover:text-stone-800 dark:hover:text-stone-200'
-          }`}
-        >
-          <span>我的造句集</span>
-          <span className="px-1.5 py-0.2 rounded-full text-xs bg-[#F3ECE1] dark:bg-stone-800 font-normal">
-            {card.userSentences?.length || 0}
-          </span>
-          {activeTab === 'sentences' && (
-            <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-amber-600 rounded-full" />
-          )}
-        </button>
-      </div>
-
-      {/* Tab 1: Details */}
-      {activeTab === 'details' && (
-        <div className="p-6 sm:p-8 space-y-6">
+      {/* Unified Detail Body */}
+      <div className="px-6 sm:px-8 pt-2 pb-7 space-y-6 border-t border-[#EFE8DC] dark:border-stone-800">
           {/* Nuance & Cultural Context */}
           {card.nuance && (
             <div className="p-4 sm:p-5 rounded-2xl bg-[#FAF6F0] dark:bg-stone-800/40 border border-[#EAE2D6] dark:border-stone-800 space-y-2">
@@ -274,52 +492,431 @@ export const CardView: React.FC<CardViewProps> = ({
             </div>
           )}
 
-          {/* Core Typical Application Scenarios & Examples */}
-          {card.examples && card.examples.length > 0 && (
-            <div>
-              <div className="flex items-center justify-between mb-3">
-                <div className="text-xs font-bold text-stone-700 dark:text-stone-300 uppercase tracking-wider flex items-center space-x-1.5">
-                  <Quote className="w-3.5 h-3.5 text-amber-600" />
-                  <span>核心典型应用场景与例句 (Core Scenarios)</span>
-                </div>
-                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[#F6EBDA] dark:bg-amber-950/40 text-[#8A4B0F] dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60 font-mono">
-                  精选 {Math.min(card.examples.length, 2)} 个高频典型语境
-                </span>
-              </div>
+          {/* Core Typical Application Scenarios & Examples (Segmented Tabs + Latest 2 Collapsed by Default) */}
+          {((card.examples && card.examples.length > 0) ||
+            (card.userSentences && card.userSentences.length > 0)) && (() => {
+            const DEFAULT_VISIBLE_USER_EXAMPLES = 2;
+            const userExamples = getUserExamples(card);
+            const historicalSentences = getUnsavedHistoricalSentences(card);
+            const systemExamples = getSystemExamples(card).slice(0, 2);
+
+            type CombinedMyItem =
+              | { kind: 'saved'; example: (typeof userExamples)[number] }
+              | { kind: 'historical'; record: UserSentenceRecord; bestEn: string };
+
+            const combinedMyItems: CombinedMyItem[] = [
+              ...userExamples.map((example) => ({ kind: 'saved' as const, example })),
+              ...historicalSentences.map((record) => ({
+                kind: 'historical' as const,
+                record,
+                bestEn: getBestEnglishFromUserSentence(record),
+              })),
+            ];
+
+            const hasMyItems = combinedMyItems.length > 0;
+            const effectiveTab: 'mine' | 'system' = hasMyItems
+              ? exampleSectionTab
+              : 'system';
+            const visibleMyItems = showAllUserExamples
+              ? combinedMyItems
+              : combinedMyItems.slice(0, DEFAULT_VISIBLE_USER_EXAMPLES);
+            const hiddenMyCount = Math.max(
+              0,
+              combinedMyItems.length - DEFAULT_VISIBLE_USER_EXAMPLES
+            );
+
+            return (
               <div className="space-y-3">
-                {card.examples.slice(0, 2).map((rawEg: any, i: number) => {
-                  const enText = typeof rawEg === 'string'
-                    ? rawEg
-                    : (rawEg.en || rawEg.sentence || rawEg.english || rawEg.example || '');
-                  const zhText = typeof rawEg === 'string'
-                    ? ''
-                    : (rawEg.zh || rawEg.chinese || rawEg.translation || rawEg.meaning || '');
-                  const sceneTag = typeof rawEg === 'string'
-                    ? '真实场景'
-                    : (rawEg.scene || rawEg.category || rawEg.tag || '真实场景');
-                  const scenarioDesc = typeof rawEg === 'object'
-                    ? (rawEg.scenarioDescription || rawEg.context || rawEg.description || '')
-                    : '';
+                {/* Section Header: Segmented Tab Switch when User Examples or Historical Sentences Exist */}
+                {hasMyItems ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex items-center p-0.5 rounded-xl bg-[#F3ECE1] dark:bg-stone-800/80 border border-[#EAE2D6] dark:border-stone-700">
+                      <button
+                        type="button"
+                        onClick={() => setExampleSectionTab('mine')}
+                        className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                          effectiveTab === 'mine'
+                            ? 'bg-[#FFFEFA] dark:bg-stone-700 text-amber-900 dark:text-amber-300 shadow-2xs'
+                            : 'text-stone-500 dark:text-stone-400 hover:text-stone-800 dark:hover:text-stone-200'
+                        }`}
+                      >
+                        <BookmarkCheck className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                        <span>我的例句</span>
+                        <span className="font-mono text-[11px] opacity-80">
+                          {combinedMyItems.length}
+                        </span>
+                      </button>
 
-                  if (!enText) return null;
+                      {systemExamples.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setExampleSectionTab('system')}
+                          className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                            effectiveTab === 'system'
+                              ? 'bg-[#FFFEFA] dark:bg-stone-700 text-stone-900 dark:text-stone-100 shadow-2xs'
+                              : 'text-stone-500 dark:text-stone-400 hover:text-stone-800 dark:hover:text-stone-200'
+                          }`}
+                        >
+                          <Quote className="w-3.5 h-3.5 text-amber-600/80 dark:text-amber-400/80" />
+                          <span>系统参考</span>
+                          <span className="font-mono text-[11px] opacity-80">
+                            {systemExamples.length}
+                          </span>
+                        </button>
+                      )}
+                    </div>
 
-                  return (
-                    <InteractiveExampleSentence
-                      key={i}
-                      sentence={enText}
-                      translation={zhText}
-                      expression={card.expression}
-                      sceneTag={sceneTag}
-                      scenarioDescription={scenarioDesc}
-                      onOpenAnalysis={handleOpenAnalysis}
-                      onCopy={() => handleCopyExample(enText, i)}
-                      isCopied={copiedExampleIdx === i}
-                    />
-                  );
-                })}
+                    <span className="text-[11px] text-stone-400 dark:text-stone-500">
+                      {effectiveTab === 'mine'
+                        ? hiddenMyCount > 0 && !showAllUserExamples
+                          ? '默认展示最新 2 条 · 含历史造句'
+                          : userExamples.length > 0
+                          ? '轻练填空与拼句将优先使用已存例句'
+                          : '点击「加入轻练」可设为填空与拼句题库'
+                        : '地道母语参考，可随时对照'}
+                    </span>
+                  </div>
+                ) : (
+                  systemExamples.length > 0 && (
+                    <div className="flex items-center justify-between">
+                      <div className="text-xs font-bold text-stone-700 dark:text-stone-300 uppercase tracking-wider flex items-center space-x-1.5">
+                        <Quote className="w-3.5 h-3.5 text-amber-600" />
+                        <span>核心典型应用场景与例句 (Core Scenarios)</span>
+                      </div>
+                      <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[#F6EBDA] dark:bg-amber-950/40 text-[#8A4B0F] dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60 font-mono">
+                        精选 {systemExamples.length} 个高频典型语境
+                      </span>
+                    </div>
+                  )
+                )}
+
+                {/* User Examples & Historical Sentences List (Default: Top 2 Newest / Pinned First + Inline Expandable AI Critique) */}
+                {effectiveTab === 'mine' && hasMyItems && (
+                  <div className="space-y-3">
+                    {visibleMyItems.map((item, i) => {
+                      const renderCritiqueDrawer = (
+                        critiqueKey: string,
+                        critique: UserSentenceRecord | null,
+                        displayedEn: string
+                      ) => {
+                        if (!critique) return null;
+                        const isOpen = Boolean(expandedCritiques[critiqueKey]);
+                        const hasScenario =
+                          critique.promptScenario &&
+                          !['自由造句', '自由造句实战', '自主实战造句', '日常真实造句'].includes(
+                            critique.promptScenario.trim()
+                          );
+                        const rawDiffers =
+                          critique.sentence &&
+                          critique.sentence.trim().toLowerCase() !==
+                            displayedEn.trim().toLowerCase();
+
+                        return (
+                          <div className="px-1">
+                            <button
+                              type="button"
+                              onClick={() => toggleCritique(critiqueKey)}
+                              className="w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#FAF6F0]/80 hover:bg-[#F3ECE1] dark:bg-stone-800/50 dark:hover:bg-stone-800 border border-[#EAE2D6]/80 dark:border-stone-800 text-[11px] transition-colors cursor-pointer"
+                            >
+                              <div className="flex items-center space-x-2 min-w-0">
+                                <span
+                                  className={`font-mono font-bold px-1.5 py-0.5 rounded-md ${
+                                    critique.score >= 90
+                                      ? 'bg-emerald-100/80 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                      : critique.score >= 75
+                                      ? 'bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                                      : 'bg-rose-100/80 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                  }`}
+                                >
+                                  {critique.score}分
+                                </span>
+                                {critique.isSentenceComplete === false ? (
+                                  <span className="inline-flex items-center space-x-0.5 text-rose-600 dark:text-rose-400 font-medium">
+                                    <AlertCircle className="w-3 h-3" />
+                                    <span>语义未完整</span>
+                                  </span>
+                                ) : critique.isSentenceComplete === true ? (
+                                  <span className="inline-flex items-center space-x-0.5 text-emerald-700 dark:text-emerald-400 font-medium">
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    <span>完整自然</span>
+                                  </span>
+                                ) : null}
+                                {rawDiffers && !isOpen && (
+                                  <span className="text-stone-400 dark:text-stone-500 truncate hidden sm:inline">
+                                    原句：{critique.sentence}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="inline-flex items-center space-x-1 text-stone-500 dark:text-stone-400 font-medium shrink-0">
+                                <span>{isOpen ? '收起 AI 点评' : '查看原句与 AI 点评'}</span>
+                                {isOpen ? (
+                                  <ChevronUp className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                )}
+                              </span>
+                            </button>
+
+                            {isOpen && (
+                              <div className="mt-1.5 p-3.5 rounded-xl bg-[#FFFEFA] dark:bg-stone-900/70 border border-[#EAE2D6] dark:border-stone-800 space-y-2.5 text-xs animate-in fade-in">
+                                {hasScenario && (
+                                  <div className="p-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/60 dark:border-amber-900/40 text-[11px] text-amber-900 dark:text-amber-200">
+                                    <span className="font-semibold">造句背景：</span>
+                                    {critique.promptScenario}
+                                  </div>
+                                )}
+
+                                {critique.sentence && (
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="space-y-0.5 min-w-0">
+                                      <div className="text-[11px] font-semibold text-stone-400 dark:text-stone-500">
+                                        我的原句
+                                      </div>
+                                      <p className="font-serif text-stone-800 dark:text-stone-200 leading-relaxed">
+                                        "{critique.sentence}"
+                                      </p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => speakEnglish(critique.sentence)}
+                                      className="p-1 rounded-lg text-stone-400 hover:text-amber-600 cursor-pointer shrink-0 mt-0.5"
+                                      title="朗读我的原句"
+                                    >
+                                      <Volume2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+
+                                {critique.missingParts && critique.missingParts.length > 0 && (
+                                  <div className="p-2.5 rounded-lg bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/70 dark:border-rose-900/50 text-rose-700 dark:text-rose-200 space-y-0.5">
+                                    <div className="text-[11px] font-semibold text-rose-800 dark:text-rose-300">
+                                      完善建议：
+                                    </div>
+                                    <ul className="list-disc list-inside space-y-0.5 text-[11px]">
+                                      {critique.missingParts.map((part, pIdx) => (
+                                        <li key={pIdx}>{part}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
+
+                                {critique.feedback && (
+                                  <div className="space-y-0.5">
+                                    <div className="text-[11px] font-semibold text-stone-500 dark:text-stone-400">
+                                      AI 导师点评
+                                    </div>
+                                    <p className="text-stone-600 dark:text-stone-300 leading-relaxed">
+                                      {critique.feedback}
+                                    </p>
+                                  </div>
+                                )}
+
+                                {critique.alternativeAnalysis && (
+                                  <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 pt-1 border-t border-[#EFE8DC] dark:border-stone-800">
+                                    💡 {critique.alternativeAnalysis}
+                                  </p>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      };
+
+                      if (item.kind === 'saved') {
+                        const eg = item.example;
+                        const itemKey = eg.id || `user-eg-${i}`;
+                        const matchedCritique = findMatchingSentenceRecord(card, eg);
+                        const dateBadge = eg.createdAt
+                          ? eg.createdAt.slice(5, 10).replace('-', '/')
+                          : undefined;
+                        const sceneLabel = eg.pinned
+                          ? '置顶主力句'
+                          : eg.scene || '我的例句';
+
+                        return (
+                          <div key={itemKey} className="space-y-1.5">
+                            <InteractiveExampleSentence
+                              sentence={eg.en}
+                              translation={eg.zh}
+                              zhHighlight={eg.zhHighlight || ''}
+                              expression={card.expression}
+                              targetChineseMeaning={card.chineseMeaning}
+                              targetCollocationHints={
+                                card.collocations?.map((c) => c.translation) || []
+                              }
+                              sceneTag={sceneLabel}
+                              metaLabel={dateBadge}
+                              scenarioDescription={eg.scenarioDescription || ''}
+                              collectedVocab={collectedVocab}
+                              onCollectExpression={onCollectExpression}
+                              onUncollectExpression={onUncollectExpression}
+                              onCopy={() => handleCopyExample(eg.en, i)}
+                              isCopied={copiedExampleIdx === i}
+                              headerActions={
+                                onUpdateCard ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateCard(togglePinUserExampleOnCard(card, eg))
+                                      }
+                                      className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                                        eg.pinned
+                                          ? 'text-amber-600 dark:text-amber-400 bg-amber-100/70 dark:bg-amber-950/50 hover:bg-amber-100'
+                                          : 'text-stone-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-[#FFFEFA] dark:hover:bg-stone-700'
+                                      }`}
+                                      title={eg.pinned ? '取消置顶' : '置顶为主力复习句'}
+                                      aria-label={eg.pinned ? '取消置顶' : '置顶为主力复习句'}
+                                    >
+                                      <Star
+                                        className={`w-3.5 h-3.5 ${
+                                          eg.pinned ? 'fill-amber-500 text-amber-500' : ''
+                                        }`}
+                                      />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateCard(removeUserExampleFromCard(card, eg))
+                                      }
+                                      className="p-1.5 rounded-lg text-stone-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-[#FFFEFA] dark:hover:bg-stone-700 transition-colors cursor-pointer"
+                                      title="移出我的例句（若全部移出，轻练将自动恢复使用系统例句）"
+                                      aria-label="移出我的例句"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </>
+                                ) : undefined
+                              }
+                            />
+                            {renderCritiqueDrawer(itemKey, matchedCritique, eg.en)}
+                          </div>
+                        );
+                      }
+
+                      // Historical user sentence (from past review attempts)
+                      const { record, bestEn } = item;
+                      const itemKey = record.id || `hist-eg-${i}`;
+                      const datePart = record.createdAt
+                        ? record.createdAt.slice(5, 10).replace('-', '/')
+                        : undefined;
+                      const scenarioNote =
+                        record.promptScenario &&
+                        !['自由造句', '自由造句实战', '自主实战造句', '日常真实造句'].includes(
+                          record.promptScenario.trim()
+                        )
+                          ? record.promptScenario.trim()
+                          : '';
+
+                      return (
+                        <div key={itemKey} className="space-y-1.5">
+                          <InteractiveExampleSentence
+                            sentence={bestEn}
+                            translation={scenarioNote || undefined}
+                            expression={card.expression}
+                            targetChineseMeaning={card.chineseMeaning}
+                            targetCollocationHints={
+                              card.collocations?.map((c) => c.translation) || []
+                            }
+                            sceneTag="历史造句"
+                            metaLabel={datePart}
+                            collectedVocab={collectedVocab}
+                            onCollectExpression={onCollectExpression}
+                            onUncollectExpression={onUncollectExpression}
+                            onCopy={() => handleCopyExample(bestEn, 200 + i)}
+                            isCopied={copiedExampleIdx === 200 + i}
+                            headerActions={
+                              onUpdateCard ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onUpdateCard(
+                                      promoteHistoricalSentenceToUserExample(card, record)
+                                    )
+                                  }
+                                  className="inline-flex items-center space-x-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-amber-800 dark:text-amber-300 bg-[#FFFEFA] hover:bg-amber-50 dark:bg-stone-800 dark:hover:bg-amber-950/50 border border-amber-200/80 dark:border-amber-800/60 transition-colors cursor-pointer mr-0.5"
+                                  title="存入「我的例句」，后续填空与拼句将优先使用这句"
+                                >
+                                  <Bookmark className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                                  <span>加入轻练</span>
+                                </button>
+                              ) : undefined
+                            }
+                          />
+                          {renderCritiqueDrawer(itemKey, record, bestEn)}
+                        </div>
+                      );
+                    })}
+
+                    {hiddenMyCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllUserExamples((prev) => !prev)}
+                        className="w-full py-2.5 px-4 rounded-xl border border-[#EAE2D6] dark:border-stone-800 bg-[#FAF6F0]/70 hover:bg-[#F3ECE1] dark:bg-stone-800/40 dark:hover:bg-stone-800 text-xs font-medium text-stone-600 dark:text-stone-300 flex items-center justify-center space-x-1.5 transition-colors cursor-pointer"
+                      >
+                        {showAllUserExamples ? (
+                          <>
+                            <ChevronUp className="w-3.5 h-3.5 text-stone-400" />
+                            <span>收起，仅看最新 {DEFAULT_VISIBLE_USER_EXAMPLES} 条</span>
+                          </>
+                        ) : (
+                          <>
+                            <ChevronDown className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                            <span>
+                              展开其余 {hiddenMyCount} 条我的例句（共 {combinedMyItems.length} 条）
+                            </span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* System Reference Examples */}
+                {effectiveTab === 'system' && systemExamples.length > 0 && (
+                  <div className="space-y-3">
+                    {systemExamples.map((rawEg: any, i: number) => {
+                      const enText = typeof rawEg === 'string'
+                        ? rawEg
+                        : (rawEg.en || rawEg.sentence || rawEg.english || rawEg.example || '');
+                      const zhText = typeof rawEg === 'string'
+                        ? ''
+                        : (rawEg.zh || rawEg.chinese || rawEg.translation || rawEg.meaning || '');
+                      const sceneTag = typeof rawEg === 'string'
+                        ? '真实场景'
+                        : (rawEg.scene || rawEg.category || rawEg.tag || '真实场景');
+                      const scenarioDesc = typeof rawEg === 'object'
+                        ? (rawEg.scenarioDescription || rawEg.context || rawEg.description || '')
+                        : '';
+                      const zhHighlight = typeof rawEg === 'object' ? (rawEg.zhHighlight || '') : '';
+                      const copyIdx = 100 + i;
+
+                      if (!enText) return null;
+
+                      return (
+                        <InteractiveExampleSentence
+                          key={`sys-eg-${i}`}
+                          sentence={enText}
+                          translation={zhText}
+                          zhHighlight={zhHighlight}
+                          expression={card.expression}
+                          targetChineseMeaning={card.chineseMeaning}
+                          targetCollocationHints={card.collocations?.map((c) => c.translation) || []}
+                          sceneTag={sceneTag}
+                          scenarioDescription={scenarioDesc}
+                          collectedVocab={collectedVocab}
+                          onCollectExpression={onCollectExpression}
+                          onUncollectExpression={onUncollectExpression}
+                          onCopy={() => handleCopyExample(enText, copyIdx)}
+                          isCopied={copiedExampleIdx === copyIdx}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Memory Hook */}
           {card.memoryHook && (
@@ -335,199 +932,21 @@ export const CardView: React.FC<CardViewProps> = ({
               </div>
             </div>
           )}
-        </div>
-      )}
 
-      {/* Tab 2: User Sentences */}
-      {activeTab === 'sentences' && (
-        <div className="p-6 sm:p-8 space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-stone-900 dark:text-stone-100">
-              你在复习中产出的历史造句记录
-            </h3>
-            <span className="text-xs text-stone-400 tabular-nums">
-              共 {card.userSentences?.length || 0} 条记录
-            </span>
-          </div>
-
-          {!card.userSentences || card.userSentences.length === 0 ? (
-            <div className="py-12 text-center border-2 border-dashed border-[#EAE2D6] dark:border-stone-800 rounded-2xl p-6 space-y-3">
-              <History className="w-8 h-8 text-stone-300 dark:text-stone-600 mx-auto" />
-              <div className="space-y-1">
-                <p className="text-sm text-stone-600 dark:text-stone-300 font-semibold">
-                  还没有该表达的复习造句记录
-                </p>
-                <p className="text-xs text-stone-400 max-w-md mx-auto leading-relaxed">
-                  在「智能复习」中使用该表达造句并提交 AI 检验后，你的原句与母语润色会自动同步到这里。
-                </p>
-              </div>
-              {onNavigateToReview && (
-                <button
-                  type="button"
-                  onClick={onNavigateToReview}
-                  className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-sm transition-all cursor-pointer"
-                >
-                  <Calendar className="w-3.5 h-3.5" />
-                  <span>前往智能复习练习</span>
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="space-y-4">
-              {card.userSentences.length > 1 && (
-                <div className="flex items-center justify-between p-2.5 rounded-xl bg-stone-100 dark:bg-stone-800 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setSentenceIdx((prev) => Math.max(0, prev - 1))}
-                    disabled={sentenceIdx === 0}
-                    className="px-2.5 py-1 rounded bg-white dark:bg-stone-700 text-stone-700 dark:text-stone-300 font-semibold disabled:opacity-40 disabled:cursor-not-allowed flex items-center space-x-1 shadow-xs"
-                  >
-                    <ChevronLeft className="w-3.5 h-3.5" />
-                    <span>上一句</span>
-                  </button>
-
-                  <span className="font-mono font-bold text-stone-600 dark:text-stone-300">
-                    造句 {sentenceIdx + 1} / {card.userSentences.length}
-                  </span>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSentenceIdx((prev) =>
-                        Math.min(card.userSentences.length - 1, prev + 1)
-                      )
-                    }
-                    disabled={sentenceIdx >= card.userSentences.length - 1}
-                    className="px-2.5 py-1 rounded bg-white dark:bg-stone-700 text-stone-700 dark:text-stone-300 font-semibold disabled:opacity-40 disabled:cursor-not-allowed flex items-center space-x-1 shadow-xs"
-                  >
-                    <span>下一句</span>
-                    <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-
-              {card.userSentences.map((sent, idx) => (
-                <div
-                  key={sent.id}
-                  className={`p-4 rounded-2xl bg-stone-50 dark:bg-stone-800/40 border transition-all space-y-3 ${
-                    card.userSentences.length > 1 && idx === sentenceIdx
-                      ? 'border-amber-400 dark:border-amber-600 ring-2 ring-amber-400/20 shadow-md'
-                      : 'border-stone-200 dark:border-stone-800'
-                  }`}
-                >
-                  {/* Custom scenario tag if present */}
-                  {sent.promptScenario &&
-                    sent.promptScenario !== '自主实战造句' &&
-                    sent.promptScenario !== '自由造句实战' && (
-                      <div className="p-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/50 dark:border-amber-900/30 text-xs text-amber-900 dark:text-amber-200">
-                        <span className="font-bold">造句背景：</span>
-                        {sent.promptScenario}
-                      </div>
-                    )}
-
-                  <div className="flex items-center justify-between">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-extrabold px-2 py-0.5 rounded-full bg-amber-600 text-white font-mono tabular-nums">
-                        {sent.score}分
-                      </span>
-                      {sent.isSentenceComplete === false && (
-                        <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/60">
-                          <AlertCircle className="w-3 h-3" />
-                          <span>语义未完整</span>
-                        </span>
-                      )}
-                      {sent.isSentenceComplete === true && (
-                        <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60">
-                          <CheckCircle2 className="w-3 h-3" />
-                          <span>语义完整</span>
-                        </span>
-                      )}
-                      <span className="text-xs text-stone-400 tabular-nums">
-                        {sent.createdAt}
-                      </span>
-                    </div>
-                    <div className="flex items-center space-x-1">
-                      <button
-                        type="button"
-                        onClick={() => handleOpenAnalysis(sent.sentence, '', card.expression)}
-                        className="p-1 px-2 rounded-lg bg-stone-100 hover:bg-stone-200 dark:bg-stone-700 dark:hover:bg-stone-600 text-stone-600 dark:text-stone-300 text-xs flex items-center space-x-1 cursor-pointer"
-                        title="长按或点击查看词义解析与发音"
-                      >
-                        <BookOpen className="w-3 h-3 text-amber-500" />
-                        <span className="text-[11px]">解析</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => speakEnglish(sent.sentence)}
-                        className="p-1 rounded text-stone-400 hover:text-amber-600"
-                        title="朗读"
-                      >
-                        <Volume2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-
-                  <p className="text-sm font-serif font-medium text-stone-900 dark:text-stone-100">
-                    "{sent.sentence}"
-                  </p>
-
-                  {sent.missingParts && sent.missingParts.length > 0 && (
-                    <div className="p-2.5 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/80 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-200 space-y-1">
-                      <div className="font-semibold text-rose-800 dark:text-rose-300">
-                        对照情境遗漏提醒：
-                      </div>
-                      <ul className="list-disc list-inside space-y-0.5">
-                        {sent.missingParts.map((part, pIdx) => (
-                          <li key={pIdx}>{part}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  <div className="text-xs text-stone-600 dark:text-stone-300 bg-white dark:bg-stone-900/60 p-3 rounded-xl border border-stone-200/50 dark:border-stone-800">
-                    <div className="font-semibold text-stone-700 dark:text-stone-300 mb-1">
-                      导师解析：
-                    </div>
-                    <p className="leading-relaxed">{sent.feedback}</p>
-                  </div>
-
-                  {sent.nativeAlternative && (
-                    <div className="text-xs text-[#8A4B0F] dark:text-amber-300 bg-[#F6EBDA]/65 dark:bg-amber-950/40 p-3 rounded-xl border border-amber-200/70 dark:border-amber-900/40 space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <div className="font-semibold text-[#8A4B0F] dark:text-amber-300">
-                          母语者润色版本：
-                        </div>
-                        <div className="flex items-center space-x-1">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenAnalysis(sent.nativeAlternative!, '', card.expression)}
-                            className="p-1 px-1.5 rounded bg-[#FFFEFA] dark:bg-amber-900/60 hover:bg-white text-amber-800 dark:text-amber-300 text-[11px] flex items-center space-x-1 cursor-pointer"
-                            title="逐词解析与发音"
-                          >
-                            <BookOpen className="w-3 h-3" />
-                            <span>解析</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => speakEnglish(sent.nativeAlternative!)}
-                            className="p-1 rounded text-amber-700 dark:text-amber-400 hover:text-amber-900"
-                            title="朗读母语版本"
-                          >
-                            <Volume2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                      <p className="font-serif italic font-medium">
-                        "{sent.nativeAlternative}"
-                      </p>
-                    </div>
-                  )}
-                </div>
-              ))}
+          {/* Direct Practice CTA when available */}
+          {onNavigateToReview && (
+            <div className="pt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={onNavigateToReview}
+                className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-xs transition-all cursor-pointer"
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                <span>立即轻练这个表达</span>
+              </button>
             </div>
           )}
-        </div>
-      )}
+      </div>
 
       {/* Footer Navigation */}
       {(onNext || onPrev) && (
@@ -553,14 +972,6 @@ export const CardView: React.FC<CardViewProps> = ({
         </div>
       )}
 
-      {/* Sentence Deep Breakdown Modal (Triggered on long-press or click) */}
-      <SentenceAnalysisModal
-        isOpen={Boolean(analysisTarget)}
-        onClose={() => setAnalysisTarget(null)}
-        sentence={analysisTarget?.sentence || ''}
-        translation={analysisTarget?.translation}
-        expression={analysisTarget?.expression || card.expression}
-      />
     </div>
   );
 };

@@ -136,7 +136,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {mode === 'login' ? '登录您的内测账号' : '凭邀请码开启云端学习'}
           </h2>
           <p className="text-xs text-amber-100/95 mt-1">
-            每日解锁 5 次免费 AI 深度评测，自动合并同步您的本地词库与造句记录
+            每日解锁 10 次免费 AI 深度评测，自动合并同步您的本地词库与造句记录
           </p>
         </div>
 

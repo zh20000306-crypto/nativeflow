@@ -54,6 +54,25 @@ function emitGuestTrialExceeded(message: string, quota?: QuotaStatus): void {
   });
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function isQuotaLimitError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    (err.code === 'GUEST_TRIAL_EXCEEDED' || err.code === 'DAILY_QUOTA_EXCEEDED')
+  );
+}
+
 export async function apiRequest<T>(
   url: string,
   options: {
@@ -92,14 +111,14 @@ export async function apiRequest<T>(
   const trimmed = rawText.trim();
 
   if (!trimmed || trimmed.startsWith('<')) {
-    throw new Error('服务响应超时或通道繁忙，请点击重试');
+    throw new ApiError('服务响应超时或通道繁忙，请点击重试', res.status || 502);
   }
 
   let parsed: any;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    throw new Error('服务响应格式异常，请点击重试');
+    throw new ApiError('服务响应格式异常，请点击重试', res.status || 502);
   }
 
   if (parsed?._quota) {
@@ -112,17 +131,17 @@ export async function apiRequest<T>(
     if (res.status === 429 && parsed?.code === 'GUEST_TRIAL_EXCEEDED') {
       const msg =
         String(parsed.error || '') ||
-        '您已完成 2 次游客体验，凭内测邀请码注册即可解锁每日 5 次 AI 额度并同步本地数据。';
+        '您已完成 3 次游客体验，凭内测邀请码注册即可解锁每日 10 次 AI 额度并同步本地数据。';
       emitGuestTrialExceeded(msg, parsed.quota);
-      throw new Error(msg);
+      throw new ApiError(msg, 429, 'GUEST_TRIAL_EXCEEDED');
     }
 
     if (res.status === 429 && parsed?.code === 'DAILY_QUOTA_EXCEEDED') {
       const msg =
         String(parsed.error || '') ||
-        '今日 5 次实时 AI 额度已用完（明日自动刷新）。';
+        '今日 10 次实时 AI 额度已用完（明日自动刷新）。';
       if (parsed.quota) emitQuotaUpdated(parsed.quota);
-      throw new Error(msg);
+      throw new ApiError(msg, 429, 'DAILY_QUOTA_EXCEEDED');
     }
 
     let rawErr = parsed?.error || 'AI 评测服务暂时繁忙，请稍后重试';
@@ -137,9 +156,9 @@ export async function apiRequest<T>(
         rawErr.includes('overloaded') ||
         rawErr.includes('timed out'))
     ) {
-      throw new Error('AI 节点当前访问量较大，请点击重试');
+      throw new ApiError('AI 节点当前访问量较大，请点击重试', res.status, parsed?.code);
     }
-    throw new Error(String(rawErr));
+    throw new ApiError(String(rawErr), res.status, parsed?.code);
   }
 
   return parsed as T;

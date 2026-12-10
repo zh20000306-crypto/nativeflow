@@ -1,19 +1,29 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { Cloud, CheckCircle2, X } from 'lucide-react';
-import { ExpressionCard, UserSentenceRecord } from './types/card';
+import {
+  CollectSentenceContext,
+  CollectedVocabItem,
+  DictionaryLookupResult,
+  ExpressionCard,
+  UserSentenceRecord,
+} from './types/card';
 import { QuotaStatus, UserAccount } from './types/user';
 import { INITIAL_CARDS } from './data/initialCards';
 import { Navbar } from './components/Navbar';
 import { ReviewSession } from './components/ReviewSession';
 import { CardsLibrary } from './components/CardsLibrary';
+import type { ImportCardsResult } from './components/ImportCardsModal';
 import { AddExpressionView } from './components/AddExpressionView';
 import { CardDetailModal } from './components/CardDetailModal';
 import { AuthModal } from './components/AuthModal';
 import { AdminAnalyticsDashboard } from './components/AdminAnalyticsDashboard';
 import { applyDailyCheckIn, formatDate, getEffectiveStreak } from './utils/srs';
+import { normalizeEnglishPhrase } from './utils/highlightMatcher';
+import { getCachedWordLookup, lookupWordWithCache } from './utils/wordLookup';
 import {
   onGuestTrialExceeded,
   onQuotaUpdated,
+  postJson,
   setApiAuthToken,
 } from './utils/api';
 import {
@@ -29,6 +39,11 @@ import {
   syncLocalCardsToCloud,
   updateCloudCard,
 } from './utils/auth';
+import {
+  loadReviewGoals,
+  ReviewGoals,
+  saveReviewGoals,
+} from './utils/reviewSettings';
 
 export default function App() {
   const [initialDraft] = useState(() => loadGuestDraft());
@@ -38,7 +53,103 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
   const [quota, setQuota] = useState<QuotaStatus | null>(null);
 
-  const [cards, setCards] = useState<ExpressionCard[]>(() => initialDraft.cards);
+  const formatCollectedSceneTag = useCallback((rawScene?: string): string => {
+    const cleaned = (rawScene || '').replace(/^\[|\]$/g, '').trim();
+    if (!cleaned || cleaned === '真实场景' || cleaned === '真实语境' || cleaned === '例句划词收藏') {
+      return '原句收藏';
+    }
+    if (cleaned.startsWith('原句收藏')) return cleaned;
+    return `原句收藏 · ${cleaned}`;
+  }, []);
+
+  const hydratePresetHighlights = useCallback(
+    (list: ExpressionCard[]): ExpressionCard[] => {
+      const presetMap = new Map(INITIAL_CARDS.map((c) => [c.id, c]));
+      // Build lookup of full bilingual sentences across current library + presets to backfill previously collected cards
+      const fullSentenceMap = new Map<
+        string,
+        { zh: string; scene: string; scenarioDescription?: string }
+      >();
+      for (const sourceCard of [...INITIAL_CARDS, ...list]) {
+        if (!Array.isArray(sourceCard.examples)) continue;
+        for (const eg of sourceCard.examples) {
+          const enKey = eg.en?.trim();
+          const zhText = eg.zh?.trim();
+          if (!enKey || !zhText) continue;
+          const isGlossOnly =
+            eg.scene === '[例句划词收藏]' ||
+            (sourceCard.chineseMeaning && zhText === sourceCard.chineseMeaning.trim());
+          if (isGlossOnly) continue;
+          const existing = fullSentenceMap.get(enKey);
+          if (!existing || zhText.length > existing.zh.length) {
+            fullSentenceMap.set(enKey, {
+              zh: zhText,
+              scene: eg.scene,
+              scenarioDescription: eg.scenarioDescription,
+            });
+          }
+        }
+      }
+
+      return list.map((card) => {
+        if (!Array.isArray(card.examples)) return card;
+        const preset = presetMap.get(card.id);
+        let changed = false;
+
+        const nextExamples = card.examples.map((eg) => {
+          let updatedEg = eg;
+
+          // Backfill full Chinese sentence for previously collected cards that only saved the dictionary gloss
+          const isCollectedGlossOnly =
+            eg.scene === '[例句划词收藏]' ||
+            (eg.scene?.startsWith('原句收藏') &&
+              card.chineseMeaning &&
+              eg.zh?.trim() === card.chineseMeaning.trim());
+
+          if (isCollectedGlossOnly && eg.en) {
+            const fullSource = fullSentenceMap.get(eg.en.trim());
+            if (fullSource && fullSource.zh.length > (eg.zh?.trim().length || 0)) {
+              const validExistingHighlight =
+                eg.zhHighlight && fullSource.zh.includes(eg.zhHighlight)
+                  ? eg.zhHighlight
+                  : undefined;
+              changed = true;
+              updatedEg = {
+                ...updatedEg,
+                zh: fullSource.zh,
+                zhHighlight: validExistingHighlight,
+                scene: formatCollectedSceneTag(fullSource.scene),
+                scenarioDescription:
+                  updatedEg.scenarioDescription || fullSource.scenarioDescription || '',
+              };
+            } else if (eg.scene === '[例句划词收藏]') {
+              changed = true;
+              updatedEg = { ...updatedEg, scene: '原句收藏' };
+            }
+          }
+
+          if (preset && !updatedEg.zhHighlight) {
+            const matchedPresetEg = preset.examples.find(
+              (p) => p.en === updatedEg.en && p.zhHighlight && updatedEg.zh?.includes(p.zhHighlight)
+            );
+            if (matchedPresetEg?.zhHighlight) {
+              changed = true;
+              updatedEg = { ...updatedEg, zhHighlight: matchedPresetEg.zhHighlight };
+            }
+          }
+
+          return updatedEg;
+        });
+
+        return changed ? { ...card, examples: nextExamples } : card;
+      });
+    },
+    [formatCollectedSceneTag]
+  );
+
+  const [cards, setCards] = useState<ExpressionCard[]>(() =>
+    hydratePresetHighlights(initialDraft.cards)
+  );
   const [streak, setStreak] = useState<number>(() => initialDraft.streak);
   const [lastActiveDate, setLastActiveDate] = useState<string | null>(
     () => initialDraft.lastActiveDate
@@ -47,14 +158,12 @@ export default function App() {
   const displayStreak = getEffectiveStreak(streak, lastActiveDate);
 
   const [currentTab, setCurrentTab] = useState<'review' | 'library' | 'add'>('review');
+  const [reviewGoals, setReviewGoals] = useState<ReviewGoals>(() => loadReviewGoals());
   const [priorityReviewCardId, setPriorityReviewCardId] = useState<string | null>(null);
-  const [activeDetailState, setActiveDetailState] = useState<{
-    cardId: string;
-    initialTab: 'details' | 'sentences';
-  } | null>(null);
+  const [activeDetailCardId, setActiveDetailCardId] = useState<string | null>(null);
 
-  const activeDetailCard = activeDetailState
-    ? cards.find((c) => c.id === activeDetailState.cardId) || null
+  const activeDetailCard = activeDetailCardId
+    ? cards.find((c) => c.id === activeDetailCardId) || null
     : null;
 
   // Auth modal state
@@ -90,7 +199,9 @@ export default function App() {
         lastServerCheckInDateRef.current = res.user.lastActiveDate || null;
         try {
           const cloudCards = await fetchCloudCards();
-          setCards(cloudCards.length > 0 ? cloudCards : INITIAL_CARDS);
+          setCards(
+            cloudCards.length > 0 ? hydratePresetHighlights(cloudCards) : INITIAL_CARDS
+          );
         } catch (err) {
           console.warn('Cloud cards restore warning:', err);
         }
@@ -183,7 +294,7 @@ export default function App() {
       const mergedCards =
         syncRes.cards && syncRes.cards.length > 0 ? syncRes.cards : INITIAL_CARDS;
       const syncedUser = syncRes.user || payload.user;
-      setCards(mergedCards);
+      setCards(hydratePresetHighlights(mergedCards));
       setCurrentUser(syncedUser);
       setStreak(syncedUser.streak || 0);
       setLastActiveDate(syncedUser.lastActiveDate || null);
@@ -278,26 +389,10 @@ export default function App() {
     }
   };
 
-  const handleToggleStar = (cardId: string) => {
-    let nextCardForSync: ExpressionCard | null = null;
-    setCards((prev) =>
-      prev.map((c) => {
-        if (c.id !== cardId) return c;
-        nextCardForSync = { ...c, starred: !c.starred };
-        return nextCardForSync;
-      })
-    );
-    if (currentUser && nextCardForSync) {
-      updateCloudCard(nextCardForSync).catch((err) =>
-        console.warn('Cloud star sync warning:', err)
-      );
-    }
-  };
-
   const handleDeleteCard = (cardId: string) => {
     setCards((prev) => prev.filter((c) => c.id !== cardId));
-    if (activeDetailState && activeDetailState.cardId === cardId) {
-      setActiveDetailState(null);
+    if (activeDetailCardId === cardId) {
+      setActiveDetailCardId(null);
     }
     if (currentUser) {
       deleteCloudCard(cardId).catch((err) =>
@@ -333,17 +428,293 @@ export default function App() {
     triggerDailyCheckIn();
   };
 
-  const handleImportCards = (importedCards: ExpressionCard[]) => {
-    setCards(importedCards);
+  const handleImportCards = (result: ImportCardsResult) => {
+    setCards(result.nextCards);
     if (currentUser) {
-      syncLocalCardsToCloud(importedCards, streak, lastActiveDate).catch((err) =>
-        console.warn('Cloud import sync warning:', err)
-      );
+      if (result.mode === 'replace') {
+        syncLocalCardsToCloud(result.nextCards, streak, lastActiveDate).catch((err) =>
+          console.warn('Cloud import replace sync warning:', err)
+        );
+      } else {
+        void (async () => {
+          for (const card of result.addedCards) {
+            await saveCloudCard(card).catch((err) =>
+              console.warn('Cloud import card save warning:', err)
+            );
+          }
+          for (const card of result.updatedCards) {
+            await updateCloudCard(card).catch((err) =>
+              console.warn('Cloud import card update warning:', err)
+            );
+          }
+        })();
+      }
     }
   };
 
+  const collectedVocab = useMemo<CollectedVocabItem[]>(
+    () =>
+      cards.map((c) => ({
+        expression: c.expression,
+        chineseMeaning: c.chineseMeaning,
+      })),
+    [cards]
+  );
+
+  const handleCollectExpressionFromSentence = async (
+    rawExpr: string,
+    context?: CollectSentenceContext,
+    existingLookup?: DictionaryLookupResult | null
+  ): Promise<CollectedVocabItem | void> => {
+    const cleanExpr = rawExpr
+      .trim()
+      .replace(/^[^a-zA-Z]+|[^a-zA-Z]+$/g, '')
+      .replace(/\s+/g, ' ');
+    if (!cleanExpr) return;
+
+    const normalized = cleanExpr.toLowerCase();
+    const existingCard = cards.find(
+      (c) => c.expression.trim().toLowerCase().replace(/\s+/g, ' ') === normalized
+    );
+    if (existingCard) {
+      setSyncToast(`「${cleanExpr}」已在你的复习词库中`);
+      return {
+        expression: existingCard.expression,
+        chineseMeaning: existingCard.chineseMeaning,
+      };
+    }
+
+    const contextEn = context?.en?.trim() || '';
+    const contextZh = context?.zh?.trim() || '';
+    const isPhrase = cleanExpr.includes(' ');
+    const today = formatDate();
+
+    const buildEnrichedFields = (
+      lookup: DictionaryLookupResult | null,
+      alignedZh: string
+    ) => {
+      const primaryMeaning =
+        lookup?.contextualMeaning ||
+        lookup?.definitions?.[0]?.meaning ||
+        '例句划选收藏表达';
+      const primaryEnDef =
+        lookup?.definitions?.find((d) => d.enDef)?.enDef ||
+        `Useful English ${isPhrase ? 'phrase' : 'word'} collected from real context.`;
+      const collocations =
+        lookup?.commonPhrases && lookup.commonPhrases.length > 0
+          ? lookup.commonPhrases.slice(0, 3).map((p) => ({
+              phrase: p.phrase,
+              translation: p.meaning,
+            }))
+          : [{ phrase: cleanExpr, translation: primaryMeaning }];
+
+      const fullZh = contextZh || primaryMeaning;
+      const candidateZhHighlight =
+        alignedZh ||
+        (lookup?.zhHighlight && fullZh.includes(lookup.zhHighlight) ? lookup.zhHighlight : '');
+      const validZhHighlight =
+        candidateZhHighlight && fullZh.includes(candidateZhHighlight)
+          ? candidateZhHighlight
+          : primaryMeaning && fullZh.includes(primaryMeaning)
+          ? primaryMeaning
+          : undefined;
+
+      return {
+        phoneticUs: lookup?.phoneticUs || '',
+        phoneticUk: lookup?.phoneticUk || '',
+        partOfSpeech: lookup?.partOfSpeech || (isPhrase ? '短语 / phrase' : '单词 / word'),
+        chineseMeaning: primaryMeaning,
+        englishDefinition: primaryEnDef,
+        nuance: lookup?.contextualMeaning
+          ? `在例句语境中表示“${lookup.contextualMeaning}”，非常适合日常口语直接复用。`
+          : '从真实英语例句中划选收藏的地道表达，已自动加入艾宾浩斯复习计划。',
+        collocations,
+        fullZh,
+        validZhHighlight,
+      };
+    };
+
+    // 1. Check prefetched / already-resolved lookup synchronously for 0ms instant collect
+    const immediateLookup =
+      existingLookup || getCachedWordLookup(cleanExpr, contextEn, contextZh) || null;
+    const immediateAlignedZh =
+      context?.zhHighlight?.trim() ||
+      (immediateLookup?.zhHighlight && contextZh.includes(immediateLookup.zhHighlight)
+        ? immediateLookup.zhHighlight.trim()
+        : '');
+    const initialFields = buildEnrichedFields(immediateLookup, immediateAlignedZh);
+
+    const cardId = `card-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newCard: ExpressionCard = {
+      id: cardId,
+      expression: cleanExpr,
+      phoneticUs: initialFields.phoneticUs,
+      phoneticUk: initialFields.phoneticUk,
+      partOfSpeech: initialFields.partOfSpeech,
+      chineseMeaning: initialFields.chineseMeaning,
+      englishDefinition: initialFields.englishDefinition,
+      register: '日常生活',
+      level: 'B2',
+      nuance: initialFields.nuance,
+      collocations: initialFields.collocations,
+      examples: contextEn
+        ? [
+            {
+              scene: formatCollectedSceneTag(context?.scene),
+              scenarioDescription: context?.scenarioDescription || '',
+              en: contextEn,
+              zh: initialFields.fullZh,
+              zhHighlight: initialFields.validZhHighlight,
+            },
+          ]
+        : [],
+      memoryHook: '',
+      sentencePrompt: `请在日常对话中用 "${cleanExpr}" 造一个句子。`,
+      sentenceScenarios: [],
+      userSentences: [],
+      tags: ['日常生活'],
+      starred: true,
+      createdAt: today,
+      repetition: 0,
+      intervalDays: 1,
+      easeFactor: 2.5,
+      nextReviewDate: today,
+      lastReviewedAt: null,
+      reviewHistory: [],
+      masteryStage: 'new',
+    };
+
+    // Immediately persist & confirm so the user sees zero wait
+    handleAddCard(newCard);
+    setSyncToast(`已收藏「${cleanExpr}」到你的复习词库`);
+
+    // 2. If dictionary details or Chinese highlight weren't ready yet, enrich silently in background
+    const needsLookup = !immediateLookup;
+    const needsAlign = Boolean(contextEn && contextZh && !initialFields.validZhHighlight);
+    if (needsLookup || needsAlign) {
+      const userSnapshot = currentUser;
+      void (async () => {
+        try {
+          const resolvedLookup = immediateLookup
+            ? immediateLookup
+            : await lookupWordWithCache(
+                cleanExpr,
+                contextEn || undefined,
+                contextZh || undefined
+              ).catch(() => null);
+
+          let resolvedAlignedZh =
+            immediateAlignedZh ||
+            (resolvedLookup?.zhHighlight && contextZh.includes(resolvedLookup.zhHighlight)
+              ? resolvedLookup.zhHighlight.trim()
+              : '');
+
+          if (!resolvedAlignedZh && contextEn && contextZh) {
+            if (context?.alignedZhPromise) {
+              resolvedAlignedZh = await context.alignedZhPromise.catch(() => '');
+            } else {
+              resolvedAlignedZh = await postJson<{ zhHighlight?: string }>(
+                '/api/align-highlight',
+                {
+                  expression: cleanExpr,
+                  en: contextEn,
+                  zh: contextZh,
+                }
+              )
+                .then((res) =>
+                  typeof res?.zhHighlight === 'string' ? res.zhHighlight.trim() : ''
+                )
+                .catch(() => '');
+            }
+          }
+
+          const enriched = buildEnrichedFields(resolvedLookup, resolvedAlignedZh);
+          let syncedCloud = false;
+
+          setCards((prev) => {
+            if (!prev.some((c) => c.id === cardId)) return prev;
+            return prev.map((c) => {
+              if (c.id !== cardId) return c;
+              const nextExamples =
+                c.examples.length > 0
+                  ? c.examples.map((eg, idx) =>
+                      idx === 0
+                        ? {
+                            ...eg,
+                            zh: eg.zh || enriched.fullZh,
+                            zhHighlight: eg.zhHighlight || enriched.validZhHighlight,
+                          }
+                        : eg
+                    )
+                  : c.examples;
+
+              const merged: ExpressionCard = {
+                ...c,
+                phoneticUs: c.phoneticUs || enriched.phoneticUs,
+                phoneticUk: c.phoneticUk || enriched.phoneticUk,
+                partOfSpeech:
+                  c.partOfSpeech === '单词 / word' || c.partOfSpeech === '短语 / phrase'
+                    ? enriched.partOfSpeech
+                    : c.partOfSpeech,
+                chineseMeaning:
+                  c.chineseMeaning === '例句划选收藏表达'
+                    ? enriched.chineseMeaning
+                    : c.chineseMeaning,
+                englishDefinition:
+                  c.englishDefinition?.startsWith('Useful English ')
+                    ? enriched.englishDefinition
+                    : c.englishDefinition,
+                nuance:
+                  c.nuance.startsWith('从真实英语例句中划选收藏')
+                    ? enriched.nuance
+                    : c.nuance,
+                collocations:
+                  c.collocations.length <= 1 &&
+                  c.collocations[0]?.phrase === cleanExpr
+                    ? enriched.collocations
+                    : c.collocations,
+                examples: nextExamples,
+              };
+              if (userSnapshot && !syncedCloud) {
+                syncedCloud = true;
+                queueMicrotask(() => {
+                  updateCloudCard(merged).catch((err) =>
+                    console.warn('Cloud card enrich sync warning:', err)
+                  );
+                });
+              }
+              return merged;
+            });
+          });
+        } catch {
+          // non-fatal background enrichment failure
+        }
+      })();
+    }
+
+    return {
+      expression: cleanExpr,
+      chineseMeaning: initialFields.chineseMeaning,
+    };
+  };
+
+  const handleUncollectExpressionFromSentence = (rawExpr: string) => {
+    const norm = normalizeEnglishPhrase(rawExpr);
+    if (!norm) return;
+
+    const matchingCards = cards.filter(
+      (c) => normalizeEnglishPhrase(c.expression) === norm
+    );
+    if (matchingCards.length === 0) return;
+
+    for (const card of matchingCards) {
+      handleDeleteCard(card.id);
+    }
+    setSyncToast(`已取消收藏「${matchingCards[0].expression}」`);
+  };
+
   const handlePracticeCardNow = (cardId: string) => {
-    setActiveDetailState(null);
+    setActiveDetailCardId(null);
     setPriorityReviewCardId(cardId);
     setCurrentTab('review');
   };
@@ -358,6 +729,11 @@ export default function App() {
     );
   }
 
+  const handleUpdateReviewGoals = (nextGoals: ReviewGoals) => {
+    const saved = saveReviewGoals(nextGoals);
+    setReviewGoals(saved);
+  };
+
   return (
     <div className="min-h-screen bg-[#FAF6F0] dark:bg-stone-950 text-stone-900 dark:text-stone-100 flex flex-col font-sans transition-colors selection:bg-amber-500/20 selection:text-amber-900 dark:selection:text-amber-200">
       {/* Top Navbar */}
@@ -368,6 +744,8 @@ export default function App() {
         streak={displayStreak}
         user={currentUser}
         quota={quota}
+        reviewGoals={reviewGoals}
+        onUpdateReviewGoals={handleUpdateReviewGoals}
         onOpenAuth={(mode) => {
           setAuthNotice(null);
           setAuthModalMode(mode || 'login');
@@ -405,7 +783,8 @@ export default function App() {
             cards={cards}
             onUpdateCard={handleUpdateCard}
             onSaveSentence={handleSaveSentence}
-            onToggleStar={handleToggleStar}
+            onCollectExpression={handleCollectExpressionFromSentence}
+            onUncollectExpression={handleUncollectExpressionFromSentence}
             onNavigateToAdd={() => setCurrentTab('add')}
             streak={displayStreak}
             quota={quota}
@@ -416,19 +795,14 @@ export default function App() {
             }}
             priorityCardId={priorityReviewCardId}
             onPriorityCardConsumed={() => setPriorityReviewCardId(null)}
+            reviewGoals={reviewGoals}
           />
         )}
 
         {currentTab === 'library' && (
           <CardsLibrary
             cards={cards}
-            onSelectCard={(c) =>
-              setActiveDetailState({ cardId: c.id, initialTab: 'details' })
-            }
-            onOpenCardHistory={(c) =>
-              setActiveDetailState({ cardId: c.id, initialTab: 'sentences' })
-            }
-            onToggleStar={handleToggleStar}
+            onSelectCard={(c) => setActiveDetailCardId(c.id)}
             onDeleteCard={handleDeleteCard}
             onImportCards={handleImportCards}
             onNavigateToAdd={() => setCurrentTab('add')}
@@ -440,10 +814,9 @@ export default function App() {
             existingCards={cards}
             quota={quota}
             onAddCard={handleAddCard}
-            onToggleStar={handleToggleStar}
-            onOpenExistingCard={(card) =>
-              setActiveDetailState({ cardId: card.id, initialTab: 'details' })
-            }
+            onCollectExpression={handleCollectExpressionFromSentence}
+            onUncollectExpression={handleUncollectExpressionFromSentence}
+            onOpenExistingCard={(card) => setActiveDetailCardId(card.id)}
             onPracticeCard={handlePracticeCardNow}
             onOpenAuth={(mode) => {
               setAuthNotice(null);
@@ -473,13 +846,15 @@ export default function App() {
       </footer>
 
       {/* Card Detail Modal */}
-      {activeDetailCard && activeDetailState && (
+      {activeDetailCard && (
         <CardDetailModal
           card={activeDetailCard}
-          initialTab={activeDetailState.initialTab}
-          onClose={() => setActiveDetailState(null)}
-          onToggleStar={handleToggleStar}
+          onClose={() => setActiveDetailCardId(null)}
           onNavigateToReview={() => handlePracticeCardNow(activeDetailCard.id)}
+          onUpdateCard={handleUpdateCard}
+          collectedVocab={collectedVocab}
+          onCollectExpression={handleCollectExpressionFromSentence}
+          onUncollectExpression={handleUncollectExpressionFromSentence}
         />
       )}
 

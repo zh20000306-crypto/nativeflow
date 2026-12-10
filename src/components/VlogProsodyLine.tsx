@@ -1,7 +1,7 @@
 import React from 'react';
 import { VlogTranscriptLine } from '../types/card';
 import { Volume2, BookOpen, Plus, BookmarkCheck, Mic, Repeat } from 'lucide-react';
-import { speakEnglish } from '../utils/audio';
+import { prefetchEnglishAudio, speakEnglish } from '../utils/audio';
 
 interface VlogProsodyLineProps {
   line: VlogTranscriptLine;
@@ -76,6 +76,7 @@ export const VlogProsodyLine: React.FC<VlogProsodyLineProps> = ({
   return (
     <div
       onClick={() => onJumpToTime(line.startSeconds)}
+      onMouseEnter={() => prefetchEnglishAudio(line.textEn, 'us', 'high')}
       className={`p-3.5 sm:p-4 rounded-2xl border transition-all cursor-pointer relative group ${
         isActive
           ? 'bg-amber-500/10 dark:bg-amber-500/15 border-amber-500/60 shadow-md ring-2 ring-amber-500/25'

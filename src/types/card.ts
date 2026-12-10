@@ -5,10 +5,30 @@ export interface Collocation {
 }
 
 export interface ExampleSentence {
+  id?: string;
   en: string;
   zh: string;
+  zhHighlight?: string;
   scene: string;
   scenarioDescription?: string;
+  source?: 'user' | 'system';
+  pinned?: boolean;
+  createdAt?: string;
+}
+
+export interface CollectedVocabItem {
+  expression: string;
+  chineseMeaning?: string;
+}
+
+export interface CollectSentenceContext {
+  en: string;
+  zh?: string;
+  zhHighlight?: string;
+  alignedZhPromise?: Promise<string>;
+  scene?: string;
+  scenarioDescription?: string;
+  sourceExpression?: string;
 }
 
 export interface UserSentenceRecord {
@@ -75,11 +95,16 @@ export interface SentenceEvaluationResult {
   isGrammaticallyCorrect: boolean;
   isCollocationNatural: boolean;
   isSentenceComplete?: boolean;
+  usesTargetExpression?: boolean;
   missingParts?: string[];
   feedback: string;
   nativeAlternative: string;
   alternativeAnalysis: string;
   praisePoints?: string[];
+  userZhTranslation?: string;
+  userZhHighlight?: string;
+  nativeZhTranslation?: string;
+  nativeZhHighlight?: string;
 }
 
 export interface ComboScenario {
@@ -147,6 +172,7 @@ export interface DictionaryLookupResult {
   phoneticUk?: string;
   partOfSpeech?: string;
   contextualMeaning?: string;
+  zhHighlight?: string;
   definitions?: { pos?: string; meaning: string; enDef?: string }[];
   commonPhrases?: { phrase: string; meaning: string }[];
   inflections?: string;

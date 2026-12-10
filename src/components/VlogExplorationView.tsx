@@ -24,6 +24,7 @@ import { VlogProsodyLine } from './VlogProsodyLine';
 import { SentenceAnalysisModal } from './SentenceAnalysisModal';
 import { VlogShadowingModal } from './VlogShadowingModal';
 import { formatDate } from '../utils/srs';
+import { prefetchEnglishAudio } from '../utils/audio';
 
 interface VlogExplorationViewProps {
   onAddCard: (card: ExpressionCard) => void;
@@ -86,6 +87,24 @@ export const VlogExplorationView: React.FC<VlogExplorationViewProps> = ({
   }, [activeClip, currentTime]);
 
   const activeLine = activeClip.transcript[activeLineIndex] || activeClip.transcript[0];
+
+  // Silently pre-warm transcript sentence audio for the active clip & upcoming lines
+  useEffect(() => {
+    const lines = activeClip.transcript || [];
+    for (const item of lines.slice(0, 4)) {
+      if (item?.textEn) prefetchEnglishAudio(item.textEn, 'us', 'normal');
+    }
+  }, [activeClip.id]);
+
+  useEffect(() => {
+    const lines = activeClip.transcript || [];
+    const cur = lines[activeLineIndex];
+    const next1 = lines[activeLineIndex + 1];
+    const next2 = lines[activeLineIndex + 2];
+    if (cur?.textEn) prefetchEnglishAudio(cur.textEn, 'us', 'high');
+    if (next1?.textEn) prefetchEnglishAudio(next1.textEn, 'us', 'normal');
+    if (next2?.textEn) prefetchEnglishAudio(next2.textEn, 'us', 'normal');
+  }, [activeClip.id, activeLineIndex]);
 
   // Filtered clips
   const filteredClips = useMemo(() => {

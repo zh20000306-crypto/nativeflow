@@ -803,7 +803,7 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
               <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
                 {activeSection === 'analytics'
                   ? '本地 SQLite 持久化统计 · 覆盖复习漏斗、AI 造句题提交、响应耗时、成功率与 Token 消耗'
-                  : '游客免费体验 2 次 · 注册用户凭邀请码准入并享每日 5 次实时 AI 额度（缓存命中不扣额度）'}
+                  : `游客免费体验 ${betaOverview?.limits.guestTrialLimit ?? 3} 次 · 注册用户凭邀请码准入并享每日 ${betaOverview?.limits.userDailyAiLimit ?? 10} 次实时 AI 额度（命中公共词库缓存不扣次数）`}
               </p>
             </div>
           </div>
@@ -1299,14 +1299,14 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
                 <div className="flex items-center justify-between text-xs text-stone-500 dark:text-stone-400">
                   <span>注册内测用户</span>
                   <span className="font-mono tabular-nums">
-                    每日限额 {betaOverview?.limits.userDailyAiLimit ?? 5} 次 AI
+                    每日限额 {betaOverview?.limits.userDailyAiLimit ?? 10} 次 AI
                   </span>
                 </div>
                 <div className="text-3xl font-bold font-mono tabular-nums text-stone-900 dark:text-stone-100">
                   {formatNumber(betaOverview?.users.length || 0)}
                 </div>
                 <div className="text-xs text-stone-500 dark:text-stone-400 font-mono tabular-nums">
-                  游客限免 {betaOverview?.limits.guestTrialLimit ?? 2} 次 · 云端词卡{' '}
+                  游客限免 {betaOverview?.limits.guestTrialLimit ?? 3} 次 · 云端词卡{' '}
                   {formatNumber(
                     (betaOverview?.users || []).reduce((sum, u) => sum + u.cardCount, 0)
                   )}{' '}
@@ -1550,7 +1550,7 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
                             <td className="py-2.5 px-5 text-right font-mono tabular-nums whitespace-nowrap">
                               <span
                                 className={
-                                  u.todayAiUsed >= (betaOverview.limits.userDailyAiLimit || 5)
+                                  u.todayAiUsed >= (betaOverview.limits.userDailyAiLimit || 10)
                                     ? 'text-rose-700 dark:text-rose-400 font-semibold'
                                     : 'text-stone-700 dark:text-stone-300'
                                 }

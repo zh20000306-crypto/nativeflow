@@ -11,17 +11,30 @@ import {
   Cloud,
   Zap,
   LogIn,
+  SlidersHorizontal,
+  Coffee,
+  ArrowLeft,
 } from 'lucide-react';
 import { QuotaStatus, UserAccount } from '../types/user';
 import { ExpressionCard } from '../types/card';
 import { updateServerProfile, AVATAR_OPTIONS } from '../utils/auth';
-import { formatDate } from '../utils/srs';
+import { formatDate, getDueCards } from '../utils/srs';
+import {
+  clampFlashLimit,
+  clampLiteLimit,
+  FLASH_LIMIT_PRESETS,
+  FlashDailyLimit,
+  LITE_LIMIT_PRESETS,
+  ReviewGoals,
+} from '../utils/reviewSettings';
 
 interface UserProfileMenuProps {
   user: UserAccount | null;
   quota: QuotaStatus | null;
   cards: ExpressionCard[];
   streak: number;
+  reviewGoals: ReviewGoals;
+  onUpdateReviewGoals: (nextGoals: ReviewGoals) => void;
   onOpenAuth: (mode?: 'login' | 'register') => void;
   onUserUpdated: (user: UserAccount) => void;
   onLogout: () => void;
@@ -32,34 +45,73 @@ export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({
   quota,
   cards,
   streak,
+  reviewGoals,
+  onUpdateReviewGoals,
   onOpenAuth,
   onUserUpdated,
   onLogout,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
-  const [isEditing, setIsEditing] = useState(false);
+  const [panelView, setPanelView] = useState<'summary' | 'goals' | 'profile'>('summary');
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [editName, setEditName] = useState(user?.name || '');
   const [editAvatar, setEditAvatar] = useState(user?.avatar || '🦊');
-  const [editGoal, setEditGoal] = useState(user?.dailyGoal || 5);
+  const [draftFlashLimit, setDraftFlashLimit] = useState<FlashDailyLimit>(
+    reviewGoals.flashDailyLimit
+  );
+  const [draftFlashText, setDraftFlashText] = useState<string>(
+    reviewGoals.flashDailyLimit === 'all' ? '' : String(reviewGoals.flashDailyLimit)
+  );
+  const [draftLiteLimit, setDraftLiteLimit] = useState<number>(reviewGoals.liteDailyLimit);
+  const [draftLiteText, setDraftLiteText] = useState<string>(String(reviewGoals.liteDailyLimit));
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setIsOpen(false);
-        setIsEditing(false);
+        setPanelView('summary');
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const openGoalsEditor = () => {
+    setDraftFlashLimit(reviewGoals.flashDailyLimit);
+    setDraftFlashText(
+      reviewGoals.flashDailyLimit === 'all' ? '' : String(reviewGoals.flashDailyLimit)
+    );
+    setDraftLiteLimit(reviewGoals.liteDailyLimit);
+    setDraftLiteText(String(reviewGoals.liteDailyLimit));
+    setPanelView('goals');
+  };
+
+  const handleSaveGoals = (e: React.FormEvent) => {
+    e.preventDefault();
+    const resolvedFlash: FlashDailyLimit =
+      draftFlashLimit === 'all'
+        ? 'all'
+        : clampFlashLimit(draftFlashText ? Number(draftFlashText) : draftFlashLimit);
+    const resolvedLite = clampLiteLimit(draftLiteText ? Number(draftLiteText) : draftLiteLimit);
+    onUpdateReviewGoals({
+      flashDailyLimit: resolvedFlash,
+      liteDailyLimit: resolvedLite,
+    });
+    if (user) {
+      setPanelView('summary');
+    } else {
+      setIsOpen(false);
+      setPanelView('summary');
+    }
+  };
+
   const totalSentences = cards.reduce(
     (sum, c) => sum + (c.userSentences ? c.userSentences.length : 0),
     0
   );
+  const dueCount = getDueCards(cards).length;
 
   const todayStr = formatDate();
   const todaySentencesCount = cards.reduce((sum, c) => {
@@ -69,10 +121,13 @@ export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({
     return sum + todayList.length;
   }, 0);
   const todayReviewedCount = cards.filter((c) => c.lastReviewedAt === todayStr).length;
-  const todayStudyTotal = Math.max(todaySentencesCount, todayReviewedCount);
+  const todayStudyTotal = Math.max(todayReviewedCount, todaySentencesCount);
 
-  const goal = user?.dailyGoal || 5;
-  const progressPercent = Math.min(100, Math.round((todayStudyTotal / goal) * 100));
+  const dailyGoalTarget =
+    reviewGoals.flashDailyLimit === 'all'
+      ? Math.max(1, cards.length)
+      : reviewGoals.flashDailyLimit;
+  const progressPercent = Math.min(100, Math.round((todayStudyTotal / dailyGoalTarget) * 100));
 
   const handleSaveProfile = async () => {
     if (!user) return;
@@ -82,10 +137,13 @@ export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({
       const updated = await updateServerProfile({
         name: editName.trim() || user.name,
         avatar: editAvatar,
-        dailyGoal: Number(editGoal) || 5,
+        dailyGoal:
+          reviewGoals.flashDailyLimit === 'all'
+            ? Math.max(1, cards.length)
+            : reviewGoals.flashDailyLimit,
       });
       onUserUpdated(updated);
-      setIsEditing(false);
+      setPanelView('summary');
     } catch (err: any) {
       setSaveError(err?.message || '保存失败，请重试');
     } finally {
@@ -93,34 +151,229 @@ export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({
     }
   };
 
+  const renderGoalsForm = (showBackToSummary: boolean) => (
+    <form onSubmit={handleSaveGoals} className="space-y-3.5">
+      <div className="flex items-center justify-between pb-2 border-b border-[#EAE2D6] dark:border-stone-800">
+        <div className="flex items-center space-x-1.5">
+          {showBackToSummary && (
+            <button
+              type="button"
+              onClick={() => setPanelView('summary')}
+              className="p-1 -ml-1 rounded-lg text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 hover:bg-[#F3ECE1] dark:hover:bg-stone-800 transition-colors cursor-pointer"
+              aria-label="返回"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <span className="text-xs font-bold text-stone-900 dark:text-stone-100">
+            每日复习数量设置
+          </span>
+        </div>
+        <span className="text-[10px] text-stone-400 font-mono tabular-nums">
+          待复习 {dueCount} / {cards.length}
+        </span>
+      </div>
+
+      {/* 翻卡速记 · 每天复习数量 */}
+      <div className="space-y-2 p-2.5 rounded-xl bg-[#FAF6F0] dark:bg-stone-800/50 border border-[#EAE2D6] dark:border-stone-700/80">
+        <div className="flex items-center justify-between text-xs font-semibold text-stone-800 dark:text-stone-200">
+          <span className="flex items-center space-x-1">
+            <BookOpen className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+            <span>翻卡速记 · 每日数量</span>
+          </span>
+          <span className="font-mono text-amber-800 dark:text-amber-300 tabular-nums">
+            {draftFlashLimit === 'all' ? '全部' : `${draftFlashLimit} 词`}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5">
+          {FLASH_LIMIT_PRESETS.map((preset) => {
+            const isActive = draftFlashLimit === preset;
+            return (
+              <button
+                key={String(preset)}
+                type="button"
+                onClick={() => {
+                  setDraftFlashLimit(preset);
+                  setDraftFlashText(preset === 'all' ? '' : String(preset));
+                }}
+                className={`py-1.5 rounded-lg text-[11px] font-semibold border transition-all cursor-pointer tabular-nums ${
+                  isActive
+                    ? 'bg-amber-600 text-white border-amber-600'
+                    : 'bg-[#FFFEFA] dark:bg-stone-900 text-stone-600 dark:text-stone-300 border-[#EAE2D6] dark:border-stone-700 hover:border-amber-400'
+                }`}
+              >
+                {preset === 'all' ? '全部' : `${preset} 词`}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center justify-between pt-0.5">
+          <label htmlFor="profile-flash-custom" className="text-[11px] text-stone-500">
+            自定义（1-200）
+          </label>
+          <div className="flex items-center space-x-1">
+            <input
+              id="profile-flash-custom"
+              type="text"
+              inputMode="numeric"
+              value={draftFlashText}
+              onChange={(e) => {
+                const cleaned = e.target.value.replace(/[^\d]/g, '').slice(0, 3);
+                setDraftFlashText(cleaned);
+                if (cleaned && Number(cleaned) > 0) {
+                  setDraftFlashLimit(clampFlashLimit(Number(cleaned)));
+                }
+              }}
+              placeholder="如 12"
+              className="w-16 px-2 py-1 rounded-lg bg-[#FFFEFA] dark:bg-stone-900 border border-[#DDD3C3] dark:border-stone-700 text-center text-xs font-mono font-semibold text-stone-900 dark:text-stone-100 focus:outline-none focus:border-amber-500"
+            />
+            <span className="text-[11px] text-stone-500">词</span>
+          </div>
+        </div>
+      </div>
+
+      {/* 今日轻练 · 每天轻练数量 */}
+      <div className="space-y-2 p-2.5 rounded-xl bg-[#FAF6F0] dark:bg-stone-800/50 border border-[#EAE2D6] dark:border-stone-700/80">
+        <div className="flex items-center justify-between text-xs font-semibold text-stone-800 dark:text-stone-200">
+          <span className="flex items-center space-x-1">
+            <Coffee className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+            <span>今日轻练 · 每日句数</span>
+          </span>
+          <span className="font-mono text-amber-800 dark:text-amber-300 tabular-nums">
+            {draftLiteLimit} 句
+          </span>
+        </div>
+
+        <div className="grid grid-cols-4 gap-1.5">
+          {LITE_LIMIT_PRESETS.map((preset) => {
+            const isActive = draftLiteLimit === preset;
+            return (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => {
+                  setDraftLiteLimit(preset);
+                  setDraftLiteText(String(preset));
+                }}
+                className={`py-1.5 rounded-lg text-[11px] font-semibold border transition-all cursor-pointer tabular-nums ${
+                  isActive
+                    ? 'bg-amber-600 text-white border-amber-600'
+                    : 'bg-[#FFFEFA] dark:bg-stone-900 text-stone-600 dark:text-stone-300 border-[#EAE2D6] dark:border-stone-700 hover:border-amber-400'
+                }`}
+              >
+                {preset} 句
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center justify-between pt-0.5">
+          <label htmlFor="profile-lite-custom" className="text-[11px] text-stone-500">
+            自定义（1-50）
+          </label>
+          <div className="flex items-center space-x-1">
+            <input
+              id="profile-lite-custom"
+              type="text"
+              inputMode="numeric"
+              value={draftLiteText}
+              onChange={(e) => {
+                const cleaned = e.target.value.replace(/[^\d]/g, '').slice(0, 2);
+                setDraftLiteText(cleaned);
+                if (cleaned && Number(cleaned) > 0) {
+                  setDraftLiteLimit(clampLiteLimit(Number(cleaned)));
+                }
+              }}
+              placeholder="如 5"
+              className="w-16 px-2 py-1 rounded-lg bg-[#FFFEFA] dark:bg-stone-900 border border-[#DDD3C3] dark:border-stone-700 text-center text-xs font-mono font-semibold text-stone-900 dark:text-stone-100 focus:outline-none focus:border-amber-500"
+            />
+            <span className="text-[11px] text-stone-500">句</span>
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center space-x-2 pt-1">
+        <button
+          type="button"
+          onClick={() => {
+            if (showBackToSummary) {
+              setPanelView('summary');
+            } else {
+              setIsOpen(false);
+            }
+          }}
+          className="flex-1 py-1.5 text-xs rounded-lg border border-[#EAE2D6] dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:bg-[#F3ECE1] dark:hover:bg-stone-800 transition-colors cursor-pointer"
+        >
+          取消
+        </button>
+        <button
+          type="submit"
+          className="flex-1 py-1.5 text-xs rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold flex items-center justify-center space-x-1 transition-colors cursor-pointer"
+        >
+          <Check className="w-3.5 h-3.5" />
+          <span>保存并应用</span>
+        </button>
+      </div>
+    </form>
+  );
+
   if (!user) {
-    const guestRemaining = quota?.mode === 'guest' ? quota.remaining : 2;
-    const guestLimit = quota?.mode === 'guest' ? quota.limit : 2;
+    const guestRemaining = quota?.mode === 'guest' ? quota.remaining : 3;
+    const guestLimit = quota?.mode === 'guest' ? quota.limit : 3;
 
     return (
-      <div className="flex items-center space-x-2 shrink-0">
+      <div className="relative flex items-center space-x-2 shrink-0" ref={menuRef}>
         <span
-          title="游客免费完整 AI 体验剩余次数，注册登录可享每日 5 次额度"
+          title="游客免费完整 AI 体验剩余次数，注册登录可享每日 10 次额度"
           className="hidden md:inline-flex items-center space-x-1 text-[11px] font-mono tabular-nums text-stone-500 dark:text-stone-400 whitespace-nowrap shrink-0"
         >
           <Zap className="w-3 h-3 text-amber-600 dark:text-amber-400" />
           <span>体验 {guestRemaining}/{guestLimit}</span>
         </span>
+
         <button
           type="button"
-          onClick={() => onOpenAuth('register')}
+          onClick={() => {
+            if (isOpen) {
+              setIsOpen(false);
+            } else {
+              openGoalsEditor();
+              setIsOpen(true);
+            }
+          }}
+          className="p-2 rounded-xl text-stone-500 hover:text-amber-800 dark:text-stone-400 dark:hover:text-amber-300 hover:bg-[#F3ECE1] dark:hover:bg-stone-800 border border-transparent hover:border-[#EAE2D6] dark:hover:border-stone-700 transition-colors cursor-pointer shrink-0"
+          title="设置每天复习数量"
+          aria-label="设置每天复习数量"
+        >
+          <SlidersHorizontal className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setIsOpen(false);
+            onOpenAuth('register');
+          }}
           className="px-3 sm:px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-xs flex items-center space-x-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Sparkles className="w-3.5 h-3.5 shrink-0" />
           <span className="sm:hidden">登录</span>
           <span className="hidden sm:inline">登录 / 内测注册</span>
         </button>
+
+        {isOpen && (
+          <div className="absolute right-0 top-full mt-2 w-80 bg-[#FFFEFA] dark:bg-stone-900 rounded-2xl shadow-2xl border border-[#EAE2D6] dark:border-stone-700 p-4 z-50 animate-in fade-in zoom-in-95 duration-150">
+            {renderGoalsForm(false)}
+          </div>
+        )}
       </div>
     );
   }
 
-  const aiRemaining = quota?.mode === 'user' ? quota.remaining : 5;
-  const aiLimit = quota?.mode === 'user' ? quota.limit : 5;
+  const aiRemaining = quota?.mode === 'user' ? quota.remaining : 10;
+  const aiLimit = quota?.mode === 'user' ? quota.limit : 10;
   const aiUsed = quota?.mode === 'user' ? quota.used : 0;
   const aiRemainingPct = Math.min(100, Math.max(0, Math.round((aiRemaining / Math.max(1, aiLimit)) * 100)));
 
@@ -151,7 +404,7 @@ export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({
       {/* Profile Dropdown Card */}
       {isOpen && (
         <div className="absolute right-0 mt-2 w-80 bg-[#FFFEFA] dark:bg-stone-900 rounded-2xl shadow-2xl border border-[#EAE2D6] dark:border-stone-700 p-4 z-50 animate-in fade-in zoom-in-95 duration-150">
-          {!isEditing ? (
+          {panelView === 'summary' ? (
             <>
               {/* User Header */}
               <div className="flex items-start justify-between pb-3 border-b border-[#EAE2D6] dark:border-stone-800">
@@ -183,9 +436,8 @@ export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({
                   onClick={() => {
                     setEditName(user.name);
                     setEditAvatar(user.avatar);
-                    setEditGoal(user.dailyGoal || 5);
                     setSaveError(null);
-                    setIsEditing(true);
+                    setPanelView('profile');
                   }}
                   className="p-1.5 rounded-lg text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 hover:bg-[#F3ECE1] dark:hover:bg-stone-800 transition-colors cursor-pointer"
                   title="编辑资料"
@@ -222,22 +474,34 @@ export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({
                 </div>
               </div>
 
-              {/* Today's Goal Progress */}
-              <div className="my-3 p-3 rounded-xl bg-[#FAF6F0] dark:bg-amber-950/20 border border-[#EAE2D6] dark:border-amber-900/40 space-y-1.5">
+              {/* Today's Goal Progress + Unified Daily Review Quantity Settings */}
+              <div className="my-3 p-3 rounded-xl bg-[#FAF6F0] dark:bg-amber-950/20 border border-[#EAE2D6] dark:border-amber-900/40 space-y-2">
                 <div className="flex items-center justify-between text-xs font-semibold text-stone-700 dark:text-stone-300">
                   <span>今日学习目标</span>
-                  <span className="font-mono tabular-nums text-[#8A4B0F] dark:text-amber-300">
-                    {todayStudyTotal} / {goal} ({progressPercent}%)
-                  </span>
+                  <button
+                    type="button"
+                    onClick={openGoalsEditor}
+                    className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-[#F3ECE1] dark:bg-stone-800 hover:bg-[#F6EBDA] dark:hover:bg-stone-700 text-[#8A4B0F] dark:text-amber-300 text-[11px] font-semibold transition-colors cursor-pointer"
+                  >
+                    <SlidersHorizontal className="w-3 h-3" />
+                    <span>设置复习数量</span>
+                  </button>
                 </div>
+
                 <div className="w-full h-1.5 rounded-sm bg-[#EFE8DC] dark:bg-stone-700 overflow-hidden">
                   <div
                     className="h-full bg-amber-600 transition-all duration-300"
                     style={{ width: `${progressPercent}%` }}
                   />
                 </div>
-                <div className="text-[10px] text-stone-400 font-mono tabular-nums">
-                  今日复习 {todayReviewedCount} 词 · 造句 {todaySentencesCount} 句
+
+                <div className="flex items-center justify-between text-[10px] text-stone-500 dark:text-stone-400 font-mono tabular-nums">
+                  <span>
+                    今日已学 {todayStudyTotal} / {dailyGoalTarget} ({progressPercent}%)
+                  </span>
+                  <span>
+                    翻卡 {reviewGoals.flashDailyLimit === 'all' ? '全部' : `${reviewGoals.flashDailyLimit}词`} · 轻练 {reviewGoals.liteDailyLimit}句
+                  </span>
                 </div>
               </div>
 
@@ -291,11 +555,21 @@ export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({
                 </button>
               </div>
             </>
+          ) : panelView === 'goals' ? (
+            renderGoalsForm(true)
           ) : (
             /* Editing Profile View */
             <div className="space-y-3">
-              <div className="text-xs font-bold text-stone-900 dark:text-stone-100 pb-1 border-b border-[#EAE2D6] dark:border-stone-800">
-                修改个人资料与每日目标
+              <div className="flex items-center space-x-1.5 text-xs font-bold text-stone-900 dark:text-stone-100 pb-1.5 border-b border-[#EAE2D6] dark:border-stone-800">
+                <button
+                  type="button"
+                  onClick={() => setPanelView('summary')}
+                  className="p-1 -ml-1 rounded-lg text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 hover:bg-[#F3ECE1] dark:hover:bg-stone-800 transition-colors cursor-pointer"
+                  aria-label="返回"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                </button>
+                <span>修改个人资料</span>
               </div>
 
               {saveError && (
@@ -334,32 +608,10 @@ export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({
                 />
               </div>
 
-              <div>
-                <label className="block text-[11px] text-stone-500 mb-1">
-                  每日造句目标 (句/天)
-                </label>
-                <div className="flex items-center space-x-2">
-                  {[3, 5, 8, 10].map((num) => (
-                    <button
-                      key={num}
-                      type="button"
-                      onClick={() => setEditGoal(num)}
-                      className={`flex-1 py-1 rounded-lg text-xs font-medium border cursor-pointer ${
-                        editGoal === num
-                          ? 'border-amber-600 bg-[#F6EBDA] dark:bg-amber-950/40 text-[#8A4B0F] dark:text-amber-300'
-                          : 'border-[#EAE2D6] dark:border-stone-700 text-stone-600'
-                      }`}
-                    >
-                      {num}句
-                    </button>
-                  ))}
-                </div>
-              </div>
-
               <div className="flex items-center space-x-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setIsEditing(false)}
+                  onClick={() => setPanelView('summary')}
                   className="flex-1 py-1.5 text-xs rounded-lg border border-[#EAE2D6] dark:border-stone-700 text-stone-600 cursor-pointer"
                 >
                   取消

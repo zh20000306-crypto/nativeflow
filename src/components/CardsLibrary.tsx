@@ -1,10 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Search,
-  Star,
   Volume2,
   Clock,
-  History,
   Download,
   Upload,
   Trash2,
@@ -15,33 +13,32 @@ import {
   FileText,
   Table,
   ChevronDown,
+  Loader2,
 } from 'lucide-react';
 import { ExpressionCard } from '../types/card';
-import { speakEnglish } from '../utils/audio';
+import { prefetchCardAudio, speakEnglish } from '../utils/audio';
 import { isDue } from '../utils/srs';
+import { getUnsavedHistoricalSentences, getUserExamples } from '../utils/userExamples';
+import { ImportCardsModal, ImportCardsResult } from './ImportCardsModal';
 
 interface CardsLibraryProps {
   cards: ExpressionCard[];
   onSelectCard: (card: ExpressionCard) => void;
-  onOpenCardHistory: (card: ExpressionCard) => void;
-  onToggleStar: (id: string) => void;
   onDeleteCard: (id: string) => void;
-  onImportCards: (cards: ExpressionCard[]) => void;
+  onImportCards: (result: ImportCardsResult) => void;
   onNavigateToAdd: () => void;
 }
 
 export const CardsLibrary: React.FC<CardsLibraryProps> = ({
   cards,
   onSelectCard,
-  onOpenCardHistory,
-  onToggleStar,
   onDeleteCard,
   onImportCards,
   onNavigateToAdd,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterMode, setFilterMode] = useState<
-    'all' | 'due' | 'learning' | 'mastered' | 'starred'
+    'all' | 'due' | 'learning' | 'mastered'
   >('all');
   const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [sortBy, setSortBy] = useState<'default' | 'due_first' | 'newest' | 'most_sentences'>('default');
@@ -87,13 +84,10 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
         return isDue(card.nextReviewDate);
       }
       if (filterMode === 'learning') {
-        return card.masteryStage === 'learning' || card.masteryStage === 'new';
+        return card.masteryStage !== 'mastered';
       }
       if (filterMode === 'mastered') {
         return card.masteryStage === 'mastered';
-      }
-      if (filterMode === 'starred') {
-        return card.starred;
       }
 
       return true;
@@ -113,6 +107,21 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
       }
       return 0;
     });
+
+  // Gently pre-warm the top visible cards (expression + example sentences) in the library
+  const visibleWarmKey = filteredCards
+    .slice(0, 6)
+    .map((c) => c.id)
+    .join(',');
+  useEffect(() => {
+    if (!visibleWarmKey) return;
+    const timer = window.setTimeout(() => {
+      for (const card of filteredCards.slice(0, 6)) {
+        prefetchCardAudio(card, { priority: 'normal' });
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [visibleWarmKey]);
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -137,6 +146,8 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
   };
 
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -213,75 +224,53 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
     showToast('已生成 Anki 专用词包文件 (.txt)，支持在 Anki 中直接一键导入！');
   };
 
-  const handleExportCSV = () => {
-    const headers = [
-      'Expression',
-      'Phonetic',
-      'ChineseMeaning',
-      'EnglishDefinition',
-      'Register',
-      'Nuance',
-      'Collocations',
-      'Examples',
-      'UserSentencesCount',
-      'MasteryStage',
-      'NextReviewDate',
-    ];
-    const rows = cards.map((c) => [
-      `"${c.expression.replace(/"/g, '""')}"`,
-      `"${(c.phoneticUs || '').replace(/"/g, '""')}"`,
-      `"${(c.chineseMeaning || '').replace(/"/g, '""')}"`,
-      `"${(c.englishDefinition || '').replace(/"/g, '""')}"`,
-      `"${(c.register || '').replace(/"/g, '""')}"`,
-      `"${(c.nuance || '').replace(/"/g, '""')}"`,
-      `"${(c.collocations || [])
-        .map((col) => `${col.phrase} (${col.translation})`)
-        .join('; ')
-        .replace(/"/g, '""')}"`,
-      `"${(c.examples || [])
-        .slice(0, 2)
-        .map((ex) => `${ex.en} (${ex.zh})`)
-        .join('; ')
-        .replace(/"/g, '""')}"`,
-      (c.userSentences || []).length,
-      c.masteryStage,
-      c.nextReviewDate,
-    ]);
+  const handleExportExcel = async () => {
+    if (isExportingExcel) return;
+    setIsExportingExcel(true);
+    try {
+      const resp = await fetch('/api/export/xlsx', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'NativeFlow-Client',
+        },
+        credentials: 'include',
+        body: JSON.stringify({ cards }),
+      });
 
-    const csvContent =
-      '\uFEFF' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `nativeflow-cards-${Date.now()}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    setShowExportMenu(false);
-    showToast('已导出 Excel/CSV 表格，可使用 Excel、WPS 或飞书表格直接打开！');
+      if (!resp.ok) {
+        let msg = '导出 Excel 失败，请稍后重试';
+        try {
+          const errJson = await resp.json();
+          if (errJson?.error) msg = errJson.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `nativeflow-cards-${dateStamp}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setShowExportMenu(false);
+      showToast('已导出精美样式 Excel 词库 (.xlsx)，支持筛选、打印及修改后直接回导！');
+    } catch (err: any) {
+      showToast(err?.message || '导出 Excel 失败，请稍后重试');
+    } finally {
+      setIsExportingExcel(false);
+    }
   };
 
-  const handleImportJSON = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      try {
-        const parsed = JSON.parse(event.target?.result as string);
-        if (Array.isArray(parsed)) {
-          onImportCards(parsed);
-          showToast(`成功恢复并导入 ${parsed.length} 张表达卡片及造句记录！`);
-        } else {
-          showToast('文件格式有误，请确保是有效的 JSON 卡片数组备份文件');
-        }
-      } catch (err) {
-        showToast('解析失败，请检查文件是否为有效的 JSON 格式');
-      }
-    };
-    reader.readAsText(file);
-    // Reset input
-    e.target.value = '';
+  const handleCompleteImport = (result: ImportCardsResult) => {
+    onImportCards(result);
+    showToast(result.summaryText);
   };
 
   return (
@@ -326,17 +315,26 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
                 </button>
 
                 <button
-                  onClick={handleExportCSV}
-                  className="w-full text-left px-3.5 py-2 text-xs text-stone-700 dark:text-stone-200 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 hover:text-emerald-800 dark:hover:text-emerald-300 flex items-start space-x-2.5 transition-colors cursor-pointer"
+                  type="button"
+                  disabled={isExportingExcel}
+                  onClick={handleExportExcel}
+                  className="w-full text-left px-3.5 py-2 text-xs text-stone-700 dark:text-stone-200 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 hover:text-emerald-800 dark:hover:text-emerald-300 flex items-start space-x-2.5 transition-colors cursor-pointer disabled:opacity-60"
                 >
-                  <Table className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
+                  {isExportingExcel ? (
+                    <Loader2 className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0 animate-spin" />
+                  ) : (
+                    <Table className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
+                  )}
                   <div>
-                    <div className="font-semibold">Excel 表格 (.csv)</div>
-                    <div className="text-[10px] text-stone-400">带BOM · Excel/飞书秒开</div>
+                    <div className="font-semibold">
+                      {isExportingExcel ? '正在生成 Excel...' : 'Excel 词库表 (.xlsx)'}
+                    </div>
+                    <div className="text-[10px] text-stone-400">精美样式 · 含我的例句与筛选</div>
                   </div>
                 </button>
 
                 <button
+                  type="button"
                   onClick={handleExportJSON}
                   className="w-full text-left px-3.5 py-2 text-xs text-stone-700 dark:text-stone-200 hover:bg-[#FAF6F0] dark:hover:bg-stone-700 flex items-start space-x-2.5 border-t border-[#EFE8DC] dark:border-stone-700/60 transition-colors cursor-pointer"
                 >
@@ -350,16 +348,14 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
             )}
           </div>
 
-          <label className="px-3 py-2 rounded-xl bg-[#FFFEFA] dark:bg-stone-800 border border-[#EAE2D6] dark:border-stone-700 text-stone-700 dark:text-stone-300 hover:bg-[#FAF6F0] text-xs font-medium flex items-center space-x-1.5 transition-colors shadow-2xs cursor-pointer">
+          <button
+            type="button"
+            onClick={() => setIsImportModalOpen(true)}
+            className="px-3 py-2 rounded-xl bg-[#FFFEFA] dark:bg-stone-800 border border-[#EAE2D6] dark:border-stone-700 text-stone-700 dark:text-stone-300 hover:bg-[#FAF6F0] dark:hover:bg-stone-700 text-xs font-medium flex items-center space-x-1.5 transition-colors shadow-2xs cursor-pointer whitespace-nowrap"
+          >
             <Upload className="w-3.5 h-3.5" />
             <span>导入数据</span>
-            <input
-              type="file"
-              accept=".json"
-              onChange={handleImportJSON}
-              className="hidden"
-            />
-          </label>
+          </button>
 
           <button
             onClick={onNavigateToAdd}
@@ -443,13 +439,7 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
                 : 'bg-[#F3ECE1] dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-[#EAE2D6]'
             }`}
           >
-            学习中 (
-            {
-              cards.filter(
-                (c) => c.masteryStage === 'learning' || c.masteryStage === 'new'
-              ).length
-            }
-            )
+            学习中 ({cards.filter((c) => c.masteryStage !== 'mastered').length})
           </button>
 
           <button
@@ -461,18 +451,6 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
             }`}
           >
             已掌握 ({cards.filter((c) => c.masteryStage === 'mastered').length})
-          </button>
-
-          <button
-            onClick={() => setFilterMode('starred')}
-            className={`text-xs px-3 py-1.5 rounded-lg font-medium transition-colors flex items-center space-x-1 cursor-pointer ${
-              filterMode === 'starred'
-                ? 'bg-amber-500 text-white shadow-xs'
-                : 'bg-[#F3ECE1] dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-[#EAE2D6]'
-            }`}
-          >
-            <Star className="w-3 h-3 fill-current" />
-            <span>星标收藏 ({cards.filter((c) => c.starred).length})</span>
           </button>
         </div>
 
@@ -568,6 +546,8 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
             return (
               <div
                 key={card.id}
+                onMouseEnter={() => prefetchCardAudio(card, { priority: 'high' })}
+                onFocus={() => prefetchCardAudio(card, { priority: 'high' })}
                 className="bg-[#FFFEFA] dark:bg-stone-900 rounded-2xl p-5 border border-[#EAE2D6] dark:border-stone-800 shadow-xs hover:shadow-md transition-all space-y-3 relative group flex flex-col justify-between"
               >
                 <div>
@@ -586,31 +566,12 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
                       {card.masteryStage === 'mastered' && (
                         <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 flex items-center space-x-1 border border-emerald-200/60 dark:border-emerald-900/60">
                           <CheckCircle2 className="w-2.5 h-2.5" />
-                          <span>已熟练掌握</span>
+                          <span>已掌握</span>
                         </span>
                       )}
                     </div>
 
                     <div className="flex items-center space-x-1">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onToggleStar(card.id);
-                        }}
-                        className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
-                          card.starred
-                            ? 'text-amber-500'
-                            : 'text-stone-300 hover:text-stone-500'
-                        }`}
-                        title="收藏"
-                      >
-                        <Star
-                          className={`w-4 h-4 ${
-                            card.starred ? 'fill-current' : ''
-                          }`}
-                        />
-                      </button>
-
                       {confirmDeleteId === card.id ? (
                         <button
                           onClick={(e) => handleDeleteWithConfirm(e, card)}
@@ -677,46 +638,47 @@ export const CardsLibrary: React.FC<CardsLibraryProps> = ({
                 </div>
 
                 {/* Footer stats & actions */}
-                <div className="pt-3 border-t border-[#EFE8DC] dark:border-stone-800 flex items-center justify-between text-xs">
-                  <div className="flex items-center space-x-2 text-stone-400">
-                    <span className="font-mono">间隔: {card.intervalDays}天</span>
-                    <span>•</span>
-                    <span>
-                      {card.userSentences?.length || 0} 篇实战造句
-                    </span>
-                  </div>
+                {(() => {
+                  const mySentenceCount =
+                    getUserExamples(card).length + getUnsavedHistoricalSentences(card).length;
+                  return (
+                    <div className="pt-3 border-t border-[#EFE8DC] dark:border-stone-800 flex items-center justify-between text-xs">
+                      <div className="flex items-center space-x-2 text-stone-400">
+                        <span className="font-mono">间隔: {card.intervalDays}天</span>
+                        {mySentenceCount > 0 && (
+                          <>
+                            <span>•</span>
+                            <span className="text-amber-800/80 dark:text-amber-300/80 font-medium tabular-nums">
+                              {mySentenceCount} 条造句
+                            </span>
+                          </>
+                        )}
+                      </div>
 
-                  <div className="flex items-center space-x-2">
-                    <button
-                      type="button"
-                      onClick={() => onOpenCardHistory(card)}
-                      className={`px-2.5 py-1 rounded-lg font-medium flex items-center space-x-1 cursor-pointer transition-colors whitespace-nowrap ${
-                        (card.userSentences?.length || 0) > 0
-                          ? 'bg-[#F6EBDA] dark:bg-amber-950/40 text-[#8A4B0F] dark:text-amber-300 hover:bg-[#EFE0C9] dark:hover:bg-amber-900/60'
-                          : 'bg-[#FAF6F0] dark:bg-stone-800/70 text-stone-600 dark:text-stone-400 hover:bg-[#F3ECE1] dark:hover:bg-stone-800 border border-[#EAE2D6] dark:border-stone-700'
-                      }`}
-                      title="查看该表达在复习页面造过的历史句子"
-                    >
-                      <History className="w-3 h-3" />
-                      <span className="tabular-nums">
-                        历史造句 ({card.userSentences?.length || 0})
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => onSelectCard(card)}
-                      className="px-2.5 py-1 rounded-lg bg-[#F3ECE1] dark:bg-stone-800 text-stone-700 dark:text-stone-300 hover:bg-[#EAE2D6] font-medium cursor-pointer whitespace-nowrap"
-                    >
-                      详情
-                    </button>
-                  </div>
-                </div>
+                      <button
+                        type="button"
+                        onClick={() => onSelectCard(card)}
+                        className="px-3 py-1 rounded-lg bg-[#F3ECE1] dark:bg-stone-800 text-stone-700 dark:text-stone-300 hover:bg-[#EAE2D6] dark:hover:bg-stone-700 font-medium cursor-pointer whitespace-nowrap transition-colors"
+                      >
+                        详情
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
             );
           })}
         </div>
       )}
+
+      {/* Dual-Mode Import Modal (Excel/CSV batch + template + AI enrichment & JSON restore) */}
+      <ImportCardsModal
+        isOpen={isImportModalOpen}
+        existingCards={cards}
+        onClose={() => setIsImportModalOpen(false)}
+        onCompleteImport={handleCompleteImport}
+        onOpenCardDetail={onSelectCard}
+      />
     </div>
   );
 };

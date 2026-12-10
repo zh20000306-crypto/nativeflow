@@ -142,17 +142,11 @@ export function calculateNextReview(
       break;
   }
 
-  // Derive mastery stage
-  let masteryStage: MasteryStage = 'learning';
-  if (newRepetition === 0) {
-    masteryStage = 'learning';
-  } else if (newInterval >= 21 || newRepetition >= 4) {
-    masteryStage = 'mastered';
-  } else if (newInterval >= 7) {
-    masteryStage = 'reviewing';
-  } else {
-    masteryStage = 'learning';
-  }
+  // Derive mastery stage (strictly binary: learning vs mastered, no intermediate state)
+  const masteryStage: MasteryStage =
+    newRepetition > 0 && (newInterval >= 21 || newRepetition >= 4)
+      ? 'mastered'
+      : 'learning';
 
   const nextReviewDate = addDays(today, newInterval);
 
@@ -196,15 +190,13 @@ export function getStats(cards: ExpressionCard[]) {
   const total = cards.length;
   const due = cards.filter((c) => isDue(c.nextReviewDate)).length;
   const mastered = cards.filter((c) => c.masteryStage === 'mastered').length;
-  const reviewing = cards.filter((c) => c.masteryStage === 'reviewing').length;
-  const learning = cards.filter((c) => c.masteryStage === 'learning' || c.masteryStage === 'new').length;
+  const learning = cards.filter((c) => c.masteryStage !== 'mastered').length;
   const totalSentences = cards.reduce((acc, c) => acc + (c.userSentences?.length || 0), 0);
 
   return {
     total,
     due,
     mastered,
-    reviewing,
     learning,
     totalSentences,
   };

@@ -10,18 +10,29 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { ExpressionCard } from '../types/card';
+import {
+  CollectSentenceContext,
+  CollectedVocabItem,
+  DictionaryLookupResult,
+  ExpressionCard,
+} from '../types/card';
 import { QuotaStatus } from '../types/user';
 import { CardView } from './CardView';
 import { formatDate } from '../utils/srs';
-import { postJson } from '../utils/api';
+import { isQuotaLimitError, postJson } from '../utils/api';
+import { prefetchCardAudio } from '../utils/audio';
 import { createTelemetrySessionId, trackLearningEvent } from '../utils/telemetry';
 
 interface AddExpressionViewProps {
   existingCards: ExpressionCard[];
   quota?: QuotaStatus | null;
   onAddCard: (card: ExpressionCard) => void;
-  onToggleStar: (id: string) => void;
+  onCollectExpression?: (
+    expr: string,
+    context?: CollectSentenceContext,
+    lookupData?: DictionaryLookupResult | null
+  ) => Promise<CollectedVocabItem | void> | CollectedVocabItem | void;
+  onUncollectExpression?: (expr: string) => Promise<void> | void;
   onOpenExistingCard?: (card: ExpressionCard) => void;
   onPracticeCard?: (cardId: string) => void;
   onOpenAuth?: (mode?: 'login' | 'register') => void;
@@ -45,7 +56,8 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
   existingCards,
   quota = null,
   onAddCard,
-  onToggleStar,
+  onCollectExpression,
+  onUncollectExpression,
   onOpenExistingCard,
   onPracticeCard,
   onOpenAuth,
@@ -55,6 +67,7 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [generatedCard, setGeneratedCard] = useState<ExpressionCard | null>(null);
+  const [lastWasCacheHit, setLastWasCacheHit] = useState(false);
   const [isSaved, setIsSaved] = useState(false);
   const [loadingStep, setLoadingStep] = useState(0);
 
@@ -93,6 +106,7 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
     setIsLoading(true);
     setErrorMsg(null);
     setGeneratedCard(null);
+    setLastWasCacheHit(false);
     setIsSaved(false);
     setLoadingStep(0);
 
@@ -137,9 +151,12 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
           }
           return { en: eg.trim(), zh: '', scene: '真实语境', scenarioDescription: '' };
         }
+        const zhText = eg?.zh || eg?.chinese || eg?.translation || eg?.meaning || '';
+        const zhHighlight = typeof eg?.zhHighlight === 'string' ? eg.zhHighlight.trim() : '';
         return {
           en: eg?.en || eg?.sentence || eg?.english || eg?.example || '',
-          zh: eg?.zh || eg?.chinese || eg?.translation || eg?.meaning || '',
+          zh: zhText,
+          zhHighlight: zhHighlight && zhText.includes(zhHighlight) ? zhHighlight : undefined,
           scene: eg?.scene || eg?.category || eg?.tag || '真实语境',
           scenarioDescription: eg?.scenarioDescription || eg?.context || eg?.description || '',
         };
@@ -185,10 +202,14 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
         masteryStage: 'new',
       };
 
+      setLastWasCacheHit(Boolean(raw?._cacheHit));
       setGeneratedCard(newCard);
+      prefetchCardAudio(newCard, { priority: 'high', includeExtras: true });
     } catch (err: any) {
-      console.error(err);
-      setErrorMsg(err.message || '分析失败，请检查输入或重试');
+      if (!isQuotaLimitError(err)) {
+        console.warn('Expression analysis request failed:', err?.message || err);
+      }
+      setErrorMsg(err?.message || '分析失败，请检查输入或重试');
     } finally {
       clearInterval(stepInterval);
       setIsLoading(false);
@@ -212,6 +233,7 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
     setInputExpression('');
     setContextHint('');
     setGeneratedCard(null);
+    setLastWasCacheHit(false);
     setIsSaved(false);
     setErrorMsg(null);
   };
@@ -342,8 +364,8 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
               <Zap className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
               <span>
                 {quota.mode === 'guest'
-                  ? '2 次游客实时 AI 体验已用完（命中公共词典缓存仍免费），注册内测账号可解锁每日 5 次额度。'
-                  : '今日 5 次实时 AI 额度已用完（命中共享词典缓存仍可免费解析，明日自动刷新）。'}
+                  ? `${quota.limit} 次游客实时 AI 体验已用完（命中公共词库缓存仍免费不扣次数），注册内测账号可解锁每日 10 次额度。`
+                  : `今日 ${quota.limit} 次实时 AI 额度已用完（命中公共词库缓存仍可免费解析不扣次数，明日自动刷新）。`}
               </span>
             </div>
             {quota.mode === 'guest' && onOpenAuth && (
@@ -460,8 +482,8 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
       {generatedCard && (
         <div className="space-y-4 animate-in fade-in slide-in-from-bottom-3 duration-300">
           <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-            <div className="flex items-center space-x-2 text-xs text-stone-600 dark:text-stone-300 font-semibold">
-              <BookOpen className="w-4 h-4 text-amber-600" />
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-stone-600 dark:text-stone-300 font-semibold">
+              <BookOpen className="w-4 h-4 text-amber-600 shrink-0" />
               <span>
                 {duplicateOfGenerated
                   ? `词库中已存在 “${duplicateOfGenerated.expression}”`
@@ -469,6 +491,11 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
                   ? '已保存到你的复习词库，现在就可以趁热练一句！'
                   : '卡片解析完成！请确认并保存至复习词库'}
               </span>
+              {lastWasCacheHit && (
+                <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                  · 命中公共词库缓存，未扣次数
+                </span>
+              )}
             </div>
 
             <div className="flex items-center space-x-2">
@@ -533,11 +560,12 @@ export const AddExpressionView: React.FC<AddExpressionViewProps> = ({
 
           <CardView
             card={generatedCard}
-            onToggleStar={() => {
-              setGeneratedCard((prev) =>
-                prev ? { ...prev, starred: !prev.starred } : null
-              );
-            }}
+            collectedVocab={existingCards.map((c) => ({
+              expression: c.expression,
+              chineseMeaning: c.chineseMeaning,
+            }))}
+            onCollectExpression={onCollectExpression}
+            onUncollectExpression={onUncollectExpression}
           />
         </div>
       )}
